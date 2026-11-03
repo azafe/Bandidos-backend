@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { settlementFields, prepareSettlement, SettlementError } from "./serviceSettlement.js";
 import crypto from "node:crypto";
 import express from "express";
 import cors from "cors";
@@ -317,6 +318,7 @@ async function validateSharedGroomer(db, tenantId, record, res) {
 }
 
 const updateAgendaSchema = z.object({
+  ...settlementFields,
   date: dateSchema.optional(),
   time: timeSchema.optional(),
   duration: z.coerce.number().int().min(1).optional(),
@@ -466,12 +468,13 @@ const updatePaymentMethodSchema = z.object({
 });
 
 const createServiceRecordSchema = z.object({
+  ...settlementFields,
   date: z.string().min(1),
   pet_id: z.string().uuid(),
   customer_id: z.string().uuid(),
   service_type_id: z.string().uuid(),
   price: z.coerce.number().min(0),
-  payment_method_id: z.string().uuid(),
+  payment_method_id: z.string().uuid().nullable().optional(),
   groomer_id: z.string().uuid().optional().nullable(),
   second_groomer_id: z.string().uuid().optional().nullable(),
   third_groomer_id: z.string().uuid().optional().nullable(),
@@ -479,12 +482,13 @@ const createServiceRecordSchema = z.object({
 });
 
 const updateServiceRecordSchema = z.object({
+  ...settlementFields,
   date: z.string().min(1).optional(),
   pet_id: z.string().uuid().optional(),
   customer_id: z.string().uuid().optional(),
   service_type_id: z.string().uuid().optional(),
   price: z.coerce.number().min(0).optional(),
-  payment_method_id: z.string().uuid().optional(),
+  payment_method_id: z.string().uuid().nullable().optional(),
   groomer_id: z.string().uuid().optional().nullable(),
   notes: z.preprocess(emptyStringToNull, z.string().min(1).nullable().optional())
 });
@@ -1536,6 +1540,17 @@ app.get("/me", requireAuth, async (req, res) => {
   }
 });
 
+// Agenda es la fuente del servicio realizado; services conserva las cargas manuales.
+const serviceActivitySql = `(
+  SELECT id, tenant_id, date, price, groomer_id, second_groomer_id, third_groomer_id,
+         commission_rate_snapshot, customer_id FROM services
+  UNION ALL
+  SELECT a.id, a.tenant_id, a.date, a.price, a.groomer_id, a.second_groomer_id, a.third_groomer_id,
+         a.commission_rate_snapshot, p.customer_id
+  FROM agenda_turnos a LEFT JOIN pets p ON p.id=a.pet_id AND p.tenant_id=a.tenant_id
+  WHERE a.status='finished'
+)`;
+
 app.get("/reports/summary", async (req, res) => {
   const from = typeof req.query.from === "string" ? req.query.from.trim() : "";
   const to = typeof req.query.to === "string" ? req.query.to.trim() : "";
@@ -1568,7 +1583,7 @@ app.get("/reports/summary", async (req, res) => {
   try {
     const servicesResult = await pool.query(
       `SELECT COALESCE(SUM(price), 0) AS total
-       FROM services ${whereClause}`,
+       FROM ${serviceActivitySql} activity ${whereClause}`,
       params
     );
     // La comisión del groomer es un costo del período: si no se resta acá, el
@@ -1576,8 +1591,8 @@ app.get("/reports/summary", async (req, res) => {
     // se guarda como fracción (0.40 = 40%); sin groomer asignado se usa la
     // misma tasa por defecto que el resto de la app.
     const commissionsResult = await pool.query(
-      `SELECT COALESCE(SUM(s.price * COALESCE(e.commission_rate, 0.40)), 0) AS total
-       FROM services s
+      `SELECT COALESCE(SUM(s.price * COALESCE(s.commission_rate_snapshot, e.commission_rate, 0.40)), 0) AS total
+       FROM ${serviceActivitySql} s
        LEFT JOIN employees e ON e.id = s.groomer_id
        ${servicesWhereClause}`,
       params
@@ -1642,7 +1657,7 @@ app.get("/reports/daily", async (req, res) => {
          COALESCE(s.services_total, 0) - COALESCE(d.daily_expenses_total, 0) AS net_total
        FROM (
          SELECT date, SUM(price) AS services_total
-         FROM services
+         FROM ${serviceActivitySql} activity
          ${whereClause}
          GROUP BY date
        ) s
@@ -1687,10 +1702,15 @@ app.get("/reports/by-groomer", async (req, res) => {
       `SELECT
          e.id AS groomer_id,
          e.name AS groomer_name,
-         SUM((1.0 / (1 + (s.second_groomer_id IS NOT NULL)::int + (s.third_groomer_id IS NOT NULL)::int))) AS services_count,
-         COALESCE(SUM(s.price / (1 + (s.second_groomer_id IS NOT NULL)::int + (s.third_groomer_id IS NOT NULL)::int)), 0) AS total
-       FROM services s
-       LEFT JOIN employees e ON e.id IN (s.groomer_id, s.second_groomer_id, s.third_groomer_id)
+         SUM(1.0 / parts.count) AS services_count,
+         COALESCE(SUM(s.price / parts.count), 0) AS total
+       FROM ${serviceActivitySql} s
+       CROSS JOIN LATERAL (
+         SELECT array_remove(ARRAY[s.groomer_id, s.second_groomer_id, s.third_groomer_id], NULL) AS ids,
+                GREATEST(1, cardinality(array_remove(ARRAY[s.groomer_id, s.second_groomer_id, s.third_groomer_id], NULL))) AS count
+       ) parts
+       LEFT JOIN LATERAL unnest(parts.ids) participant(id) ON true
+       LEFT JOIN employees e ON participant.id = e.id AND e.tenant_id=s.tenant_id
        ${whereClause}
        GROUP BY e.id, e.name
        ORDER BY total DESC`,
@@ -1730,7 +1750,7 @@ app.get("/reports/by-customer", async (req, res) => {
          c.name AS customer_name,
          COUNT(s.id) AS services_count,
          COALESCE(SUM(s.price), 0) AS total
-       FROM services s
+       FROM ${serviceActivitySql} s
        JOIN customers c ON s.customer_id = c.id
        ${whereClause}
        GROUP BY c.id, c.name
@@ -1803,102 +1823,51 @@ app.get("/services", async (req, res) => {
   }
 });
 
-app.post("/services", async (req, res) => {
+async function writeServiceRecord(req, res, creating) {
   if (!req.tenantId) return sendError(res, 403, "No tenant context");
-  const parsed = createServiceRecordSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return sendError(res, 400, "Invalid request body");
-  }
-
-  const {
-    date,
-    pet_id,
-    customer_id,
-    service_type_id,
-    price,
-    payment_method_id,
-    groomer_id,
-    second_groomer_id,
-    third_groomer_id,
-    notes
-  } = parsed.data;
-
+  const parsed = (creating ? createServiceRecordSchema : updateServiceRecordSchema).safeParse(req.body);
+  if (!parsed.success) return sendError(res, 400, "Invalid request body");
+  if (!creating && !Object.keys(parsed.data).length) return sendError(res, 400, "No fields to update");
+  let client;
   try {
-    if (!(await validateSharedGroomer(pool, req.tenantId, parsed.data, res))) return;
-    const result = await pool.query(
-      `INSERT INTO services
-        (date, pet_id, customer_id, service_type_id, price, payment_method_id, groomer_id, notes, tenant_id, second_groomer_id, third_groomer_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-       RETURNING *`,
-      [
-        date,
-        pet_id,
-        customer_id,
-        service_type_id,
-        price,
-        payment_method_id,
-        groomer_id ?? null,
-        notes ?? null,
-        req.tenantId,
-        second_groomer_id ?? null,
-        third_groomer_id ?? null
-      ]
-    );
-
-    res.status(201).json(result.rows[0]);
-  } catch (err) {
-    console.error(err);
-    sendError(res, 500, "Unexpected error");
-  }
-});
-
-app.put("/services/:id", async (req, res) => {
-  if (!req.tenantId) return sendError(res, 403, "No tenant context");
-  const parsed = updateServiceRecordSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return sendError(res, 400, "Invalid request body");
-  }
-
-  const updates = parsed.data;
-  const { fields, values, idx } = buildUpdate(
-    [
-      "date",
-      "pet_id",
-      "customer_id",
-      "service_type_id",
-      "price",
-      "payment_method_id",
-      "groomer_id",
-      "notes"
-    ],
-    updates
-  );
-
-  if (fields.length === 0) {
-    return sendError(res, 400, "No fields to update");
-  }
-
-  values.push(req.params.id);
-  const tenantClause = ` AND tenant_id = $${values.push(req.tenantId)}`;
-
-  try {
-    const result = await pool.query(
-      `UPDATE services SET ${fields.join(", ")}
-       WHERE id = $${idx}${tenantClause}
-       RETURNING *`,
-      values
-    );
-
-    if (result.rowCount === 0) {
-      return sendError(res, 404, "Service not found");
+    client = await pool.connect();
+    await client.query("BEGIN");
+    let previous = {};
+    if (!creating) {
+      const current = await client.query("SELECT * FROM services WHERE id=$1 AND tenant_id=$2 FOR UPDATE", [req.params.id, req.tenantId]);
+      if (!current.rows.length) { await client.query("ROLLBACK"); return sendError(res, 404, "Service not found"); }
+      previous = current.rows[0];
     }
-
-    res.json(result.rows[0]);
+    const updates = parsed.data;
+    await prepareSettlement(client, req.tenantId, previous, updates);
+    const next = { ...previous, ...updates };
+    const payments = typeof next.payments === "string" ? JSON.parse(next.payments) : next.payments;
+    if (creating && !next.payment_method_id && !payments?.length && Number(next.price) > 0)
+      throw new SettlementError("Seleccioná un medio de pago.");
+    const allowed = ["date", "pet_id", "customer_id", "service_type_id", "price", "payment_method_id", "groomer_id", "notes", "second_groomer_id", "third_groomer_id", "commission_rate_snapshot", "payments"];
+    let result;
+    if (creating) {
+      const keys = allowed.filter(key => updates[key] !== undefined);
+      keys.push("tenant_id");
+      result = await client.query(`INSERT INTO services (${keys.join(",")}) VALUES (${keys.map((_, i) => `$${i+1}`).join(",")}) RETURNING *`, keys.map(key => key === "tenant_id" ? req.tenantId : updates[key]));
+    } else {
+      const { fields, values, idx } = buildUpdate(allowed, updates);
+      values.push(req.params.id, req.tenantId);
+      result = await client.query(`UPDATE services SET ${fields.join(",")} WHERE id=$${idx} AND tenant_id=$${idx+1} RETURNING *`, values);
+    }
+    await client.query("COMMIT");
+    res.status(creating ? 201 : 200).json(result.rows[0]);
   } catch (err) {
+    if (client) await client.query("ROLLBACK");
+    if (err instanceof SettlementError) return sendError(res, 400, err.message);
     console.error(err);
     sendError(res, 500, "Unexpected error");
-  }
-});
+  } finally { client?.release(); }
+}
+
+app.post("/services", (req, res) => writeServiceRecord(req, res, true));
+
+app.put("/services/:id", (req, res) => writeServiceRecord(req, res, false));
 
 app.delete("/services/:id", async (req, res) => {
   if (!req.tenantId) return sendError(res, 403, "No tenant context");
@@ -2878,43 +2847,12 @@ app.put("/agenda/:id", async (req, res) => {
 
   applySolicitudSummary(parsed.data);
   const updates = parsed.data;
-  const { fields, values, idx } = buildUpdate(
-    [
-      "date",
-      "time",
-      "duration",
-      "pet_id",
-      "pet_name",
-      "breed",
-      "owner_name",
-      "service_type_id",
-      "payment_method_id",
-      "deposit_payment_method_id",
-      "price",
-      "deposit_amount",
-      "notes",
-      "groomer_id",
-      "second_groomer_id",
-      "third_groomer_id",
-      "status",
-      "traslado",
-      "traslado_direccion",
-      "traslado_amount",
-      "traslado_bonificado"
-    ],
-    updates
-  );
-
-  if (fields.length === 0) {
-    return sendError(res, 400, "No fields to update");
-  }
 
   let client;
   let previousTurno;
   try {
     const trasladoFields = ["traslado", "traslado_direccion", "traslado_amount", "traslado_bonificado", "traslado_solicitud"];
-    const checksTraslado = Object.hasOwn(updates, "status") || Object.hasOwn(updates, "date") || Object.hasOwn(updates, "groomer_id") || Object.hasOwn(updates, "second_groomer_id") || Object.hasOwn(updates, "third_groomer_id") || trasladoFields.some((field) => Object.hasOwn(updates, field));
-    if (checksTraslado) {
+    {
       client = await pool.connect();
       await client.query("BEGIN");
       const current = await client.query(
@@ -2927,6 +2865,7 @@ app.put("/agenda/:id", async (req, res) => {
       }
       const previous = current.rows[0];
       previousTurno = previous;
+      await prepareSettlement(client, req.tenantId, previous, updates);
       const next = { ...previous, ...updates };
       if (!(await validateSharedGroomer(client, req.tenantId, next, res))) {
         await client.query("ROLLBACK");
@@ -2942,6 +2881,39 @@ app.put("/agenda/:id", async (req, res) => {
         await client.query("ROLLBACK");
         return;
       }
+    }
+    const { fields, values, idx } = buildUpdate(
+      [
+        "date",
+        "time",
+        "duration",
+        "pet_id",
+        "pet_name",
+        "breed",
+        "owner_name",
+        "service_type_id",
+        "payment_method_id",
+        "deposit_payment_method_id",
+        "price",
+        "deposit_amount",
+        "notes",
+        "groomer_id",
+        "second_groomer_id",
+        "third_groomer_id",
+        "commission_rate_snapshot",
+        "payments",
+        "status",
+        "traslado",
+        "traslado_direccion",
+        "traslado_amount",
+        "traslado_bonificado"
+      ],
+      updates
+    );
+
+    if (fields.length === 0) {
+      if (client) await client.query("ROLLBACK");
+      return sendError(res, 400, "No fields to update");
     }
     const db = client || pool;
     values.push(req.params.id);
@@ -3000,6 +2972,7 @@ app.put("/agenda/:id", async (req, res) => {
     }
   } catch (err) {
     if (client) await client.query("ROLLBACK");
+    if (err instanceof SettlementError) return sendError(res, 400, err.message);
     if (sendTrasladoError(res, err)) return;
     console.error(err);
     sendError(res, 500, "Unexpected error");
@@ -4040,44 +4013,9 @@ app.get("/v2/services/:id", async (req, res) => {
   } catch (err) { console.error(err); sendError(res, 500, "Unexpected error"); }
 });
 
-app.post("/v2/services", async (req, res) => {
-  if (!req.tenantId) return sendError(res, 403, "No tenant context");
-  const parsed = createServiceRecordSchema.safeParse(req.body);
-  if (!parsed.success) return sendError(res, 400, "Invalid request body");
+app.post("/v2/services", (req, res) => writeServiceRecord(req, res, true));
 
-  const { date, pet_id, customer_id, service_type_id, price, payment_method_id, groomer_id, second_groomer_id, third_groomer_id, notes } = parsed.data;
-  try {
-    if (!(await validateSharedGroomer(pool, req.tenantId, parsed.data, res))) return;
-    const result = await pool.query(
-      `INSERT INTO services (date, pet_id, customer_id, service_type_id, price, payment_method_id, groomer_id, notes, tenant_id, second_groomer_id, third_groomer_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
-      [date, pet_id, customer_id, service_type_id, price, payment_method_id, groomer_id ?? null, notes ?? null, req.tenantId, second_groomer_id ?? null, third_groomer_id ?? null]
-    );
-    res.status(201).json(result.rows[0]);
-  } catch (err) { console.error(err); sendError(res, 500, "Unexpected error"); }
-});
-
-app.put("/v2/services/:id", requireRole("admin"), async (req, res) => {
-  if (!req.tenantId) return sendError(res, 403, "No tenant context");
-  const parsed = updateServiceRecordSchema.safeParse(req.body);
-  if (!parsed.success) return sendError(res, 400, "Invalid request body");
-
-  const { fields, values, idx } = buildUpdate(
-    ["date", "pet_id", "customer_id", "service_type_id", "price", "payment_method_id", "groomer_id", "notes"],
-    parsed.data
-  );
-  if (fields.length === 0) return sendError(res, 400, "No fields to update");
-
-  values.push(req.params.id);
-  const tenantClause = ` AND tenant_id = $${values.push(req.tenantId)}`;
-  try {
-    const result = await pool.query(
-      `UPDATE services SET ${fields.join(", ")} WHERE id = $${idx}${tenantClause} RETURNING *`, values
-    );
-    if (result.rowCount === 0) return sendError(res, 404, "Service not found");
-    res.json(result.rows[0]);
-  } catch (err) { console.error(err); sendError(res, 500, "Unexpected error"); }
-});
+app.put("/v2/services/:id", requireRole("admin"), (req, res) => writeServiceRecord(req, res, false));
 
 app.delete("/v2/services/:id", requireRole("admin"), async (req, res) => {
   if (!req.tenantId) return sendError(res, 403, "No tenant context");
@@ -5418,20 +5356,28 @@ app.get("/v2/daily-incomes/system-totals", async (req, res) => {
   try {
     // 1. Servicios desde turnos finalizados en agenda (neto: precio - seña anticipada)
     const agendaServices = await pool.query(
-      `SELECT payment_method_id,
-              SUM(COALESCE(price, 0) - COALESCE(deposit_amount, 0)) AS total
-       FROM agenda_turnos
-       WHERE date = $1 AND tenant_id = $2 AND status = 'finished' AND payment_method_id IS NOT NULL
-       GROUP BY payment_method_id`,
+      `SELECT payment_method_id, SUM(amount) AS total FROM (
+         SELECT p->>'payment_method_id' AS payment_method_id, (p->>'amount')::numeric AS amount
+         FROM agenda_turnos a CROSS JOIN LATERAL jsonb_array_elements(a.payments) p
+         WHERE date=$1 AND tenant_id=$2 AND status='finished'
+         UNION ALL
+         SELECT payment_method_id::text, COALESCE(price,0)-COALESCE(deposit_amount,0)
+         FROM agenda_turnos WHERE date=$1 AND tenant_id=$2 AND status='finished'
+           AND payments='[]'::jsonb AND payment_method_id IS NOT NULL
+       ) paid GROUP BY payment_method_id`,
       [queryDate, tenantId]
     );
 
     // 1b. Servicios cargados manualmente en el módulo de servicios
     const tableServices = await pool.query(
-      `SELECT payment_method_id, SUM(COALESCE(price, 0)) AS total
-       FROM services
-       WHERE date = $1 AND tenant_id = $2 AND payment_method_id IS NOT NULL
-       GROUP BY payment_method_id`,
+      `SELECT payment_method_id, SUM(amount) AS total FROM (
+         SELECT p->>'payment_method_id' AS payment_method_id, (p->>'amount')::numeric AS amount
+         FROM services s CROSS JOIN LATERAL jsonb_array_elements(s.payments) p
+         WHERE date=$1 AND tenant_id=$2
+         UNION ALL
+         SELECT payment_method_id::text, COALESCE(price,0) FROM services
+         WHERE date=$1 AND tenant_id=$2 AND payments='[]'::jsonb AND payment_method_id IS NOT NULL
+       ) paid GROUP BY payment_method_id`,
       [queryDate, tenantId]
     );
 

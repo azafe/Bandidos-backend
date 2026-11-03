@@ -16,7 +16,7 @@ export async function createTrasladosDb({ realAuth = false, employeeSchema = tru
     CREATE TABLE service_types(id uuid PRIMARY KEY,tenant_id uuid,name text,default_price numeric DEFAULT 27000,created_at timestamptz DEFAULT now());
     CREATE TABLE comunicaciones_enviadas(tenant_id uuid,pet_id uuid,type text);
     CREATE TABLE agenda_turnos(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),tenant_id uuid NOT NULL REFERENCES tenants(id),date date NOT NULL,time time NOT NULL,duration integer DEFAULT 60,pet_id uuid,pet_name text,breed text,owner_name text,service_type_id uuid,payment_method_id uuid,deposit_payment_method_id uuid,price numeric,deposit_amount numeric NOT NULL DEFAULT 0,notes text,groomer_id uuid,status text DEFAULT 'reserved',traslado boolean NOT NULL DEFAULT false,traslado_direccion text,traslado_amount numeric NOT NULL DEFAULT 0,created_at timestamptz DEFAULT now());
-    CREATE TABLE services(tenant_id uuid,date date,payment_method_id uuid,price numeric);
+    CREATE TABLE services(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),tenant_id uuid,date date,payment_method_id uuid,price numeric,pet_id uuid,customer_id uuid,service_type_id uuid,groomer_id uuid,notes text,created_at timestamptz DEFAULT now());
     CREATE TABLE expense_categories(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),tenant_id uuid NOT NULL REFERENCES tenants(id),name text,created_at timestamptz DEFAULT now());
     CREATE TABLE daily_expenses(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),tenant_id uuid NOT NULL REFERENCES tenants(id),date date,category_id uuid REFERENCES expense_categories(id),description text,amount numeric,payment_method_id uuid,supplier_id uuid,created_at timestamptz DEFAULT now());
     CREATE TABLE fixed_expense_charges(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),tenant_id uuid NOT NULL REFERENCES tenants(id),period date,name text,category_id uuid REFERENCES expense_categories(id),amount numeric,paid_at date);
@@ -51,6 +51,7 @@ export async function createTrasladosDb({ realAuth = false, employeeSchema = tru
   const statementsMigration = await readFile(new URL("../../db/migrations/029_traslados_rendiciones.sql", import.meta.url), "utf8");
   await db.exec(statementsMigration);
   await db.exec(statementsMigration);
+  await db.exec(await readFile(new URL("../../db/migrations/037_service_payments_and_groomers.sql", import.meta.url), "utf8"));
   const teamMigration = await readFile(new URL("../../db/migrations/031_equipo_organigrama.sql", import.meta.url), "utf8");
   await db.exec(teamMigration);
   await db.exec(teamMigration);
