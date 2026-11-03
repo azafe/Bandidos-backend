@@ -15,12 +15,12 @@ test('shared grooming: persistence, validation, tenant isolation, reports and si
   const db = await createTrasladosDb();
   t.after(async () => { await db.close(); });
   try {
-  await db.db.exec(`ALTER TABLE services ADD COLUMN id uuid DEFAULT gen_random_uuid(), ADD COLUMN pet_id uuid, ADD COLUMN customer_id uuid, ADD COLUMN service_type_id uuid, ADD COLUMN groomer_id uuid, ADD COLUMN notes text, ADD COLUMN created_at timestamptz DEFAULT now();`);
   await db.db.exec(await readFile(new URL('../db/migrations/033_shared_groomer.sql', import.meta.url), 'utf8'));
   await db.db.exec(await readFile(new URL('../db/migrations/034_third_groomer.sql', import.meta.url), 'utf8'));
   await db.db.exec(await readFile(new URL('../db/migrations/034_third_groomer.sql', import.meta.url), 'utf8'));
   const [tenant, other, primary, second, outsider, driver, turno, pet, customer, type, payment] = Array.from({length:11}, () => randomUUID());
   await db.query('INSERT INTO tenants(id) VALUES($1),($2)', [tenant,other]);
+  await db.query("INSERT INTO payment_methods(id,tenant_id,name) VALUES($1,$2,'Efectivo')", [payment,tenant]);
   for (const [id, tenantId, isDriver] of [[primary,tenant,false],[second,tenant,false],[outsider,other,false],[driver,tenant,true]]) {
     await db.query('INSERT INTO employees(id,tenant_id,name,is_driver) VALUES($1,$2,$3,$4)',[id,tenantId,id,isDriver]);
   }
@@ -54,8 +54,9 @@ test('shared grooming: persistence, validation, tenant isolation, reports and si
   result=await request('/reports/by-groomer');
   assert.equal(result.status,200,JSON.stringify(result));
   assert.equal(result.body.length,2);
-  assert.deepEqual(result.body.map(row=>Number(row.total)),[10000,10000]);
-  assert.equal(result.body.reduce((sum,row)=>sum+Number(row.services_count),0),1);
+  // Un turno y una carga manual independientes de 20000: 40000 en total.
+  assert.deepEqual(result.body.map(row=>Number(row.total)),[20000,20000]);
+  assert.equal(result.body.reduce((sum,row)=>sum+Number(row.services_count),0),2);
   result=await request(`/v2/services?groomer_id=${second}`);
   assert.equal(result.body.length,1);
   for (const invalid of [primary,outsider,driver]) {
@@ -87,9 +88,9 @@ test('shared grooming: persistence, validation, tenant isolation, reports and si
   result = await request('/reports/by-groomer');
   assert.equal(result.status,200,JSON.stringify(result));
   assert.equal(result.body.length,3);
-  assert.equal(result.body.reduce((sum,row)=>sum+Number(row.total),0),80000);
+  assert.equal(result.body.reduce((sum,row)=>sum+Number(row.total),0),110000);
   const thirdReport = result.body.find(row=>row.groomer_id===third);
-  assert.equal(Number(thirdReport.total),20000);
+  assert.equal(Number(thirdReport.total),30000);
   result = await request(`/agenda/${turno}`, 'PUT', {third_groomer_id:null});
   assert.equal(result.status,200);
   result=await request(`/agenda/${turno}`,'PUT',{second_groomer_id:null});
