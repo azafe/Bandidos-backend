@@ -25,6 +25,8 @@ export function restrictDriverAccess(req, res, next) {
   }
   if (path === "/v2/me/employee" && req.method === "GET") return next();
   if (path === "/v2/chat" || path.startsWith("/v2/chat/")) return next();
+  // Avisos de viajes asignados: el chofer suscribe su propio dispositivo.
+  if (path === "/push/subscribe" && ["POST", "DELETE"].includes(req.method)) return next();
   if ((req.method === "GET" && path === "/v2/traslados/hoja-de-ruta") ||
       (req.method === "PATCH" && /^\/v2\/traslados\/[a-f\d-]+\/estado$/i.test(path)) ||
       (req.method === "POST" && /^\/v2\/traslados\/[a-f\d-]+\/cobro-chofer$/i.test(path))) {
@@ -42,7 +44,7 @@ export async function validateDriver(db, tenant, driverId) {
   if (!found.rows.length) fail(400, "Elegí un chofer activo del mismo local.");
 }
 
-export function registerTrasladosOperacionRoutes(app, pool, requireRole) {
+export function registerTrasladosOperacionRoutes(app, pool, requireRole, { sendPushToTenant = null } = {}) {
   const route = (fn) => async (req, res) => {
     try {
       if (!req.tenantId) fail(403, "No tenant context");
@@ -265,6 +267,22 @@ export function registerTrasladosOperacionRoutes(app, pool, requireRole) {
     });
     // Solo lo necesario para la pantalla del chofer.
     res.json({ monto: result.monto, fecha: result.fecha, cobrado: true });
+    // Aviso al local (las cuentas de chofer no reciben los avisos generales).
+    if (sendPushToTenant) {
+      const info = await pool.query(
+        `SELECT e.name AS chofer,m.name AS medio,a.pet_name FROM traslado_cobros k
+         JOIN traslado_solicitudes s ON s.tenant_id=k.tenant_id AND s.id=k.solicitud_id
+         JOIN agenda_turnos a ON a.tenant_id=s.tenant_id AND a.id=s.turno_id
+         LEFT JOIN employees e ON e.tenant_id=k.tenant_id AND e.id=k.chofer_id
+         LEFT JOIN payment_methods m ON m.tenant_id=k.tenant_id AND m.id=k.payment_method_id
+         WHERE k.tenant_id=$1 AND k.id=$2`, [req.tenantId, result.id]).catch(() => ({ rows: [] }));
+      const r = info.rows[0];
+      if (r && !result.repetido) void sendPushToTenant(req.tenantId, {
+        title: `💵 ${r.chofer || "Un chofer"} cobró $${Number(result.monto).toLocaleString("es-AR", { maximumFractionDigits: 2 })}`,
+        body: `Traslado de ${r.pet_name || "una mascota"}${r.medio ? ` · ${r.medio}` : ""}`,
+        url: "/traslados",
+      });
+    }
   }));
 
   app.put("/v2/traslados/orden-ruta", requireRole("admin"), route(async (req, res) => {

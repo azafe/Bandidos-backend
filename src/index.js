@@ -18,7 +18,8 @@ import webpush from "web-push";
 import { z } from "zod";
 import { pool } from "./db.js";
 import { solicitudSchema, applySolicitudSummary, syncAgendaTraslado, registerTrasladosRoutes,
-  cobradoEnPeriodo, cobrosDeCaja, sendTrasladoError, transaction } from "./traslados.js";
+  cobradoEnPeriodo, cobrosDeCaja, sendTrasladoError, transaction,
+  configurarAvisosChofer, despacharAvisos, tomarAvisos } from "./traslados.js";
 import { registerTrasladosOperacionRoutes, restrictDriverAccess, validateDriver } from "./trasladosOperacion.js";
 import { tenantPushAudience } from "./pushAudience.js";
 import { registerTrasladosHistoricosRoutes } from "./trasladosHistoricos.js";
@@ -125,6 +126,35 @@ async function sendPushToUsers(tenantId, userIds, payload) {
     catch (e) { if ([404,410].includes(e.statusCode)) await pool.query('DELETE FROM push_subscriptions WHERE id=$1',[sub.id]); }
   }));
 }
+
+// Bandimóviles: cada chofer recibe un aviso cuando le asignan, cambian o sacan
+// un viaje de hoy en adelante. Varios tramos del mismo viaje van en un solo aviso.
+const NOMBRE_TRAMO_PUSH = { busqueda: "Buscar", entrega: "Llevar" };
+const TITULO_AVISO = { nuevo: "🚐 Nuevo traslado", cambio: "🚐 Cambió un traslado", quitado: "Te sacaron un traslado" };
+configurarAvisosChofer(async (avisos) => {
+  if (!vapidConfigured) return;
+  const hoy = argentinaNow().date;
+  const grupos = new Map();
+  for (const a of avisos) {
+    if (String(a.fecha).slice(0, 10) < hoy) continue;
+    const key = `${a.tenant}/${a.chofer_id}/${a.tipo_aviso}/${a.pet_name}/${String(a.fecha).slice(0, 10)}`;
+    if (!grupos.has(key)) grupos.set(key, []);
+    grupos.get(key).push(a);
+  }
+  for (const grupo of grupos.values()) {
+    const [a] = grupo;
+    const users = await pool.query("SELECT id FROM users WHERE tenant_id=$1 AND chofer_id=$2", [a.tenant, a.chofer_id]);
+    if (!users.rows.length) continue;
+    const dia = String(a.fecha).slice(0, 10) === hoy ? "hoy" : formatPushDate(`${String(a.fecha).slice(0, 10)}T12:00:00Z`);
+    const tramos = grupo.map((t) => `${NOMBRE_TRAMO_PUSH[t.tipo] || t.tipo}${t.hora ? ` ${String(t.hora).slice(0, 5)}` : ""}`).join(" y ");
+    const direccion = a.tipo_aviso === "quitado" ? "" : grupo.find((t) => t.direccion)?.direccion;
+    await sendPushToUsers(a.tenant, users.rows.map((u) => u.id), {
+      title: TITULO_AVISO[a.tipo_aviso],
+      body: `${a.pet_name || "Mascota"} · ${dia} · ${tramos}${direccion ? ` · ${direccion}` : ""}`,
+      url: "/traslados/dia",
+    });
+  }
+});
 
 const app = express();
 
@@ -1415,7 +1445,7 @@ registerEmployeePortalRoutes(app, pool, requireRole);
 registerChatRoutes(app, pool, { sendPushToUsers });
 // Las rutas fijas deben registrarse antes de /v2/traslados/:id.
 registerTrasladosHistoricosRoutes(app, pool, requireRole);
-registerTrasladosOperacionRoutes(app, pool, requireRole);
+registerTrasladosOperacionRoutes(app, pool, requireRole, { sendPushToTenant });
 registerTrasladosResultadosRoutes(app, pool, requireRole);
 registerTrasladosRendicionesRoutes(app, pool, requireRole);
 registerTrasladosRoutes(app, pool, requireRole);
@@ -2821,6 +2851,7 @@ app.post("/v2/agenda/with-new-pet", async (req, res) => {
     }
     if (traslado) await syncAgendaTraslado(client, tenantId, turno, parsed.data, { isNew: true });
     await client.query("COMMIT");
+    despacharAvisos(client);
     res.status(201).json(turno);
 
     const deviceId = req.headers["x-device-id"] || null;
@@ -2829,6 +2860,7 @@ app.post("/v2/agenda/with-new-pet", async (req, res) => {
       body: `${formatPushDate(turno.date)} · ${String(turno.time).slice(0, 5)} · ${turno.pet_name}`,
     }, deviceId);
   } catch (err) {
+    tomarAvisos(client);
     await client.query("ROLLBACK");
     if (sendTrasladoError(res, err)) return;
     console.error(err);
@@ -2938,6 +2970,7 @@ app.put("/agenda/:id", async (req, res) => {
         result.rows[0] = refreshed.rows[0];
       }
       await client.query("COMMIT");
+      despacharAvisos(client);
       // Las notificaciones consultan el pool: liberar antes evita agotarlo
       // cuando varios turnos se finalizan al mismo tiempo.
       client.release();
@@ -2971,6 +3004,7 @@ app.put("/agenda/:id", async (req, res) => {
       }, deviceId);
     }
   } catch (err) {
+    if (client) tomarAvisos(client);
     if (client) await client.query("ROLLBACK");
     if (err instanceof SettlementError) return sendError(res, 400, err.message);
     if (sendTrasladoError(res, err)) return;

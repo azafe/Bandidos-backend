@@ -170,14 +170,55 @@ export function applySolicitudSummary(data) {
       .filter((v, i, a) => a.indexOf(v) === i)
       .join(" / ") || null;
 }
+// Avisos al chofer (push): se juntan durante la transacción y se envían solo
+// después del COMMIT. Un ROLLBACK los descarta.
+const avisosPendientes = new WeakMap();
+let enviarAvisos = null;
+export function configurarAvisosChofer(fn) { enviarAvisos = fn; }
+export function tomarAvisos(db) {
+  const avisos = avisosPendientes.get(db) || [];
+  avisosPendientes.delete(db);
+  return avisos;
+}
+export function despacharAvisos(db) {
+  const avisos = tomarAvisos(db);
+  if (avisos.length && enviarAvisos) Promise.resolve().then(() => enviarAvisos(avisos)).catch((e) => console.error("[push chofer]", e.message));
+}
+function anotarAviso(db, aviso) {
+  if (!avisosPendientes.has(db)) avisosPendientes.set(db, []);
+  avisosPendientes.get(db).push(aviso);
+}
+const CAMPOS_AVISO = ["direccion", "fecha_programada", "hora_programada"];
+// Qué le cambió a cada chofer: viaje nuevo, datos cambiados o viaje quitado.
+// Los cambios de estado (los hace el propio chofer) no generan aviso.
+export function avisosDeCambio(tenant, turno, previous, tramos) {
+  const avisos = [];
+  const base = { tenant, pet_name: turno.pet_name };
+  const activo = (t) => t && !["cancelado", "entregado"].includes(t.estado);
+  for (const t of tramos) {
+    const old = previous?.tramos.find((r) => r.tipo === t.tipo);
+    const antes = old ? tramoInput(old) : null;
+    const tramo = { tipo: t.tipo, direccion: t.direccion, fecha: t.fecha_programada || turno.date, hora: t.hora_programada };
+    if (activo(t) && t.chofer_id && t.chofer_id !== antes?.chofer_id) avisos.push({ ...base, ...tramo, chofer_id: t.chofer_id, tipo_aviso: "nuevo" });
+    else if (activo(t) && t.chofer_id && antes && activo(antes) && CAMPOS_AVISO.some((k) => (antes[k] ?? null) !== ((k === "fecha_programada" ? t[k] || turno.date : t[k]) ?? null)))
+      avisos.push({ ...base, ...tramo, chofer_id: t.chofer_id, tipo_aviso: "cambio" });
+    if (antes?.chofer_id && activo(antes) && (antes.chofer_id !== t.chofer_id || t.estado === "cancelado"))
+      avisos.push({ ...base, tipo: t.tipo, fecha: antes.fecha_programada, hora: antes.hora_programada, chofer_id: antes.chofer_id, tipo_aviso: "quitado" });
+  }
+  return avisos;
+}
+
 export async function transaction(pool, fn) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    tomarAvisos(client);
     const result = await fn(client);
     await client.query("COMMIT");
+    despacharAvisos(client);
     return result;
   } catch (e) {
+    tomarAvisos(client);
     await client.query("ROLLBACK");
     throw e;
   } finally {
@@ -340,6 +381,7 @@ export async function saveSolicitud(db, tenant, turno, input, previous = null, {
     )
       fail(409, "No se puede quitar un tramo en curso, completado o cobrado.");
   }
+  for (const aviso of avisosDeCambio(tenant, turno, previous, value.tramos)) anotarAviso(db, aviso);
   let solicitudId = previous?.id;
   if (!solicitudId) {
     const config = await db.query(
@@ -418,6 +460,9 @@ async function cancelSolicitud(db, tenant, turno, previous) {
       409,
       "El traslado está en curso, completado o cobrado. No se puede cancelar ni borrar su historia.",
     );
+  for (const t of previous.tramos) {
+    if (t.estado === "pendiente" && t.chofer_id) anotarAviso(db, { tenant, pet_name: turno.pet_name, tipo: t.tipo, fecha: t.fecha_programada, hora: t.hora_programada, chofer_id: t.chofer_id, tipo_aviso: "quitado" });
+  }
   await db.query(
     "UPDATE traslados SET estado = 'cancelado', updated_at = now() WHERE tenant_id = $1 AND solicitud_id = $2 AND estado = 'pendiente'",
     [tenant, previous.id],
@@ -591,7 +636,7 @@ export async function registrarCobro(db, tenant, solicitudId, value, userId) {
               (k) => solicitud.cobro[k] === value[k],
             )
           )
-            return solicitud.cobro;
+            return { ...solicitud.cobro, repetido: true };
           fail(409, "Ya hay un cobro registrado con otros datos.");
         }
         await reference(

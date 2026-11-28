@@ -106,9 +106,11 @@ test("operación diaria y acceso exclusivo por chofer en PostgreSQL", async (t) 
     for (const path of ["/agenda", "/v2/users", "/v2/employees", "/v2/pets", "/reports/summary", "/v2/traslados", "/v2/vehiculos", "/v2/traslados/configuracion", `/v2/traslados/${own.solicitud.tramos[0].id}`, `/v2/traslado-solicitudes/${own.solicitud.id}`]) {
       assert.equal((await request(path, "GET", undefined, "d1")).status, 403, path);
     }
-    for (const [path, method] of [[`/v2/traslado-solicitudes/${own.solicitud.id}/cobro`, "POST"], ["/v2/traslados/orden-ruta", "PUT"], ["/push/subscribe", "POST"], ["/v2/assistant/messages", "POST"], [`/v2/users/${users.d1.id}/chofer`, "PUT"]]) {
+    for (const [path, method] of [[`/v2/traslado-solicitudes/${own.solicitud.id}/cobro`, "POST"], ["/v2/traslados/orden-ruta", "PUT"], ["/v2/assistant/messages", "POST"], [`/v2/users/${users.d1.id}/chofer`, "PUT"]]) {
       assert.equal((await request(path, method, {}, "d1")).status, 403, path);
     }
+    // Bandimóviles 2.0: el chofer suscribe su dispositivo para recibir avisos de sus viajes.
+    assert.equal((await request("/push/subscribe", "POST", {}, "d1")).status, 400);
     const me = await request("/me", "GET", undefined, "d1");
     assert.equal(me.status, 200);
     assert.equal(me.body.chofer_id, drivers[0]);
