@@ -1,8 +1,9 @@
 import { z } from "zod";
 import {
   TrasladoError, transaction, lockSolicitud, saveSolicitud, tramoInput,
-  sendTrasladoError,
+  sendTrasladoError, registrarCobro,
 } from "./traslados.js";
+import { argentinaNow } from "./booking.js";
 
 const uuid = z.string().uuid();
 const fecha = z.string().date();
@@ -25,7 +26,8 @@ export function restrictDriverAccess(req, res, next) {
   if (path === "/v2/me/employee" && req.method === "GET") return next();
   if (path === "/v2/chat" || path.startsWith("/v2/chat/")) return next();
   if ((req.method === "GET" && path === "/v2/traslados/hoja-de-ruta") ||
-      (req.method === "PATCH" && /^\/v2\/traslados\/[a-f\d-]+\/estado$/i.test(path))) {
+      (req.method === "PATCH" && /^\/v2\/traslados\/[a-f\d-]+\/estado$/i.test(path)) ||
+      (req.method === "POST" && /^\/v2\/traslados\/[a-f\d-]+\/cobro-chofer$/i.test(path))) {
     return next();
   }
   return res.status(403).json({ message: "Tu cuenta solo tiene acceso a tus traslados." });
@@ -64,7 +66,9 @@ export function registerTrasladosOperacionRoutes(app, pool, requireRole) {
         t.fecha_programada,t.hora_programada,t.estado,t.notas,t.orden_ruta,t.updated_at,t.xmin::text AS revision,
         a.pet_name,a.owner_name,
         COALESCE(NULLIF(c.phone,''),NULLIF(p.owner_phone,'')) AS owner_phone,
-        e.name AS chofer_nombre,v.nombre AS vehiculo_nombre,v.patente
+        e.name AS chofer_nombre,v.nombre AS vehiculo_nombre,v.patente,
+        s.precio_total AS precio,s.bonificado,
+        EXISTS(SELECT 1 FROM traslado_cobros k WHERE k.tenant_id=s.tenant_id AND k.solicitud_id=s.id) AS cobrado
        FROM traslados t
        JOIN traslado_solicitudes s ON s.tenant_id=t.tenant_id AND s.id=t.solicitud_id
        JOIN agenda_turnos a ON a.tenant_id=s.tenant_id AND a.id=s.turno_id
@@ -98,7 +102,9 @@ export function registerTrasladosOperacionRoutes(app, pool, requireRole) {
         historial = imported.rows;
       }
     }
-    res.json({ items: result.rows, historicos_pendientes: historicos, historial });
+    // El chofer registra lo que cobró: necesita el precio y los medios de pago.
+    const medios = await pool.query("SELECT id,name FROM payment_methods WHERE tenant_id=$1 ORDER BY name", [req.tenantId]);
+    res.json({ items: result.rows, historicos_pendientes: historicos, historial, medios_pago: medios.rows });
   }));
 
   // Tablero del día (Bandimóviles 2.0): un viaje por mascota con sus tramos,
@@ -238,6 +244,27 @@ export function registerTrasladosOperacionRoutes(app, pool, requireRole) {
     if (!Object.keys(cambios).length) fail(400, "No hay cambios para guardar.");
     const [saved] = await transaction(pool, (db) => aplicarCambios(db, req.tenantId, [id], cambios));
     res.json(saved);
+  }));
+
+  // El chofer registra el cobro que recibió en la calle, desde uno de sus tramos.
+  // Queda a su nombre (fuera de caja) y entra a su rendición como siempre.
+  app.post("/v2/traslados/:id/cobro-chofer", route(async (req, res) => {
+    const id = parse(uuid, req.params.id);
+    if (!req.driverId) fail(403, "Solo un chofer registra su propio cobro desde aquí.");
+    const input = parse(z.object({ payment_method_id: uuid }).strict(), req.body);
+    const result = await transaction(pool, async (db) => {
+      const found = await db.query(
+        "SELECT solicitud_id FROM traslados WHERE tenant_id=$1 AND id=$2 AND chofer_id=$3 AND estado <> 'cancelado'",
+        [req.tenantId, id, req.driverId],
+      );
+      if (!found.rows.length) fail(404, "Tramo no encontrado.");
+      return registrarCobro(db, req.tenantId, found.rows[0].solicitud_id, {
+        fecha: argentinaNow().date, cobrado_por: "chofer", chofer_id: req.driverId,
+        payment_method_id: input.payment_method_id,
+      }, req.user.sub);
+    });
+    // Solo lo necesario para la pantalla del chofer.
+    res.json({ monto: result.monto, fecha: result.fecha, cobrado: true });
   }));
 
   app.put("/v2/traslados/orden-ruta", requireRole("admin"), route(async (req, res) => {
