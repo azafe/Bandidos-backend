@@ -254,7 +254,11 @@ const transitions = {
   entregado: ["entregado"],
   cancelado: ["cancelado", "pendiente"],
 };
-export async function saveSolicitud(db, tenant, turno, input, previous = null) {
+const ORDEN_ESTADOS = ["pendiente", "en_camino", "retirado", "entregado"];
+// Avanzar varios pasos de una vez (p. ej. el chofer retira sin marcar «en camino»)
+// solo se admite desde el avance operativo, nunca hacia atrás ni desde cancelado.
+const avanceValido = (from, to) => ORDEN_ESTADOS.indexOf(from) >= 0 && ORDEN_ESTADOS.indexOf(to) > ORDEN_ESTADOS.indexOf(from);
+export async function saveSolicitud(db, tenant, turno, input, previous = null, { saltarEstados = false } = {}) {
   if (previous?.origen === "historico") fail(409, "El traslado importado conserva su historia y no se edita como un viaje pendiente.");
   const value = parse(solicitudSchema, input);
   checkPrice(value, turno.status === "finished");
@@ -286,7 +290,8 @@ export async function saveSolicitud(db, tenant, turno, input, previous = null) {
         409,
         "Un tramo entregado conserva sus asignaciones y horario históricos.",
       );
-    if (!transitions[old?.estado || "pendiente"]?.includes(t.estado))
+    if (!transitions[old?.estado || "pendiente"]?.includes(t.estado) &&
+      !(saltarEstados && avanceValido(old?.estado || "pendiente", t.estado)))
       fail(409, "El cambio de estado del tramo no es válido.");
     if (
       previous?.cobro &&
