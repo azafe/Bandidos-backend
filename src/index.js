@@ -35,6 +35,7 @@ import {
 } from "./auth/passwordResetService.js";
 import { createPasswordResetStore } from "./auth/passwordResetStore.js";
 import { uploadPhoto } from "./storage.js";
+import { publicTiendaProduct, sortTiendaProducts } from "./tienda.js";
 import { registerEmployeePortalRoutes, restrictEmployeeAccess, validateEmployee } from "./employeePortal.js";
 import { registerChatRoutes } from "./chat.js";
 import { migrateEmployeeEcosystem, employeeMigrationNames } from "./employeeMigrations.js";
@@ -374,7 +375,9 @@ const createPetshopProductSchema = z.object({
   cost: z.coerce.number().min(0).optional().default(0),
   price: z.coerce.number().min(0),
   stock: z.coerce.number().int().min(0).optional().default(0),
-  stock_min: z.coerce.number().int().min(0).optional().default(0)
+  stock_min: z.coerce.number().int().min(0).optional().default(0),
+  en_tienda: z.boolean().optional().default(false),
+  descripcion: z.preprocess(emptyStringToNull, z.string().max(500).nullable().optional())
 });
 
 const updatePetshopProductSchema = z.object({
@@ -385,7 +388,9 @@ const updatePetshopProductSchema = z.object({
   cost: z.coerce.number().min(0).optional(),
   price: z.coerce.number().min(0).optional(),
   stock: z.coerce.number().int().min(0).optional(),
-  stock_min: z.coerce.number().int().min(0).optional()
+  stock_min: z.coerce.number().int().min(0).optional(),
+  en_tienda: z.boolean().optional(),
+  descripcion: z.preprocess(emptyStringToNull, z.string().max(500).nullable().optional())
 });
 
 const createPetshopSaleSchema = z.object({
@@ -990,6 +995,38 @@ app.get("/public/booking/:slug", limitPublicBooking, async (req, res) => {
       hours: hours.rows,
       sizes: BOOKING_SIZES,
       services: services.rows.map(publicServiceView)
+    });
+  } catch (err) {
+    console.error(err);
+    sendError(res, 500, "Unexpected error");
+  }
+});
+
+// Tienda online: el catálogo público del PetShop, con el mismo link y los
+// mismos datos del local que la web de reservas. Solo lo publicado (en_tienda).
+app.get("/public/tienda/:slug", limitPublicBooking, async (req, res) => {
+  try {
+    const booking = await findBookingTenantBySlug(req.params.slug);
+    if (!booking || !booking.tienda_enabled) return sendError(res, 404, "Store not found");
+
+    const products = await pool.query(
+      `SELECT id, name, category, descripcion, foto_url, price, stock
+       FROM petshop_products WHERE tenant_id = $1 AND en_tienda = true`,
+      [booking.tenant_id]
+    );
+
+    res.json({
+      business: {
+        name: booking.tenant_name,
+        logo_url: booking.logo_url,
+        primary_color: booking.primary_color,
+        secondary_color: booking.secondary_color,
+        address: booking.address,
+        whatsapp: booking.whatsapp
+      },
+      // Para el botón "Reservar turno": solo si la web de reservas está prendida.
+      booking_enabled: Boolean(booking.enabled),
+      products: sortTiendaProducts(products.rows.map(publicTiendaProduct))
     });
   } catch (err) {
     console.error(err);
@@ -3164,7 +3201,8 @@ app.delete("/v2/service-types/:id", async (req, res) => {
 
 const BOOKING_SETTINGS_FIELDS = [
   "enabled", "slug", "address", "whatsapp", "cancellation_policy",
-  "capacity", "slot_interval", "min_notice_minutes", "max_days_ahead", "cancel_hours"
+  "capacity", "slot_interval", "min_notice_minutes", "max_days_ahead", "cancel_hours",
+  "tienda_enabled"
 ];
 
 const BOOKING_SETTINGS_DEFAULTS = {
@@ -3177,7 +3215,8 @@ const BOOKING_SETTINGS_DEFAULTS = {
   slot_interval: 30,
   min_notice_minutes: 120,
   max_days_ahead: 30,
-  cancel_hours: 24
+  cancel_hours: 24,
+  tienda_enabled: false
 };
 
 const loadBookingConfig = async (tenantId) => {
@@ -3243,6 +3282,7 @@ app.put("/v2/booking/settings", requireRole("admin"), async (req, res) => {
     const finalSlug = data.slug ?? current.rows[0]?.slug ?? null;
     // Sin link no hay página: no se puede prender la web sin elegir uno.
     if (data.enabled && !finalSlug) return sendError(res, 400, "A slug is required to enable online booking");
+    if (data.tienda_enabled && !finalSlug) return sendError(res, 400, "A slug is required to enable the online store");
 
     const fields = BOOKING_SETTINGS_FIELDS.filter((f) => data[f] !== undefined);
     const values = fields.map((f) => data[f]);
@@ -3403,14 +3443,15 @@ app.post("/v2/petshop/products", async (req, res) => {
   if (!req.tenantId) return sendError(res, 403, "No tenant context");
   const parsed = createPetshopProductSchema.safeParse(req.body);
   if (!parsed.success) return sendError(res, 400, "Invalid request body");
-  const { name, sku, category, supplier_id, cost, price, stock, stock_min } = parsed.data;
+  const { name, sku, category, supplier_id, cost, price, stock, stock_min, en_tienda, descripcion } = parsed.data;
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
     const result = await client.query(
-      `INSERT INTO petshop_products (name, sku, category, supplier_id, cost, price, stock, stock_min, tenant_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
-      [name, sku ?? null, category ?? null, supplier_id ?? null, cost ?? 0, price, stock ?? 0, stock_min ?? 0, req.tenantId]
+      `INSERT INTO petshop_products (name, sku, category, supplier_id, cost, price, stock, stock_min, en_tienda, descripcion, tenant_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+      [name, sku ?? null, category ?? null, supplier_id ?? null, cost ?? 0, price, stock ?? 0, stock_min ?? 0,
+        en_tienda ?? false, descripcion ?? null, req.tenantId]
     );
     // El stock con el que se da de alta queda en el historial. No cuenta como
     // conteo: el producto sigue "sin contar" hasta que alguien lo cuente.
@@ -3440,7 +3481,7 @@ app.put("/v2/petshop/products/:id", async (req, res) => {
   const parsed = updatePetshopProductSchema.safeParse(req.body);
   if (!parsed.success) return sendError(res, 400, "Invalid request body");
   const { fields, values, idx } = buildUpdate(
-    ["name", "sku", "category", "supplier_id", "cost", "price", "stock", "stock_min"], parsed.data
+    ["name", "sku", "category", "supplier_id", "cost", "price", "stock", "stock_min", "en_tienda", "descripcion"], parsed.data
   );
   if (fields.length === 0) return sendError(res, 400, "No fields to update");
   values.push(req.params.id);
@@ -3487,6 +3528,36 @@ app.put("/v2/petshop/products/:id", async (req, res) => {
     sendError(res, 500, "Unexpected error");
   } finally {
     client.release();
+  }
+});
+
+// Foto del producto para la tienda online. Igual que la de mascotas: la key
+// de storage no lleva tenant, así que se chequea antes de subir.
+app.post("/v2/petshop/products/:id/photo", async (req, res) => {
+  if (!req.tenantId) return sendError(res, 403, "No tenant context");
+  const parsed = uploadPhotoSchema.safeParse(req.body);
+  if (!parsed.success) return sendError(res, 400, "Invalid request body");
+
+  const decoded = decodePhotoDataUrl(parsed.data.image);
+  if (decoded.error) return sendError(res, 400, decoded.error);
+
+  try {
+    const owned = await pool.query(
+      "SELECT 1 FROM petshop_products WHERE id = $1 AND tenant_id = $2",
+      [req.params.id, req.tenantId]
+    );
+    if (owned.rowCount === 0) return sendError(res, 404, "Product not found");
+
+    const photoUrl = await uploadPhoto("petshop", req.params.id, decoded.buffer, decoded.mimeType);
+    const result = await pool.query(
+      `UPDATE petshop_products SET foto_url = $1, updated_at = now() WHERE id = $2 AND tenant_id = $3 RETURNING *`,
+      [photoUrl, req.params.id, req.tenantId]
+    );
+    if (result.rowCount === 0) return sendError(res, 404, "Product not found");
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    sendError(res, 500, "Unexpected error");
   }
 });
 

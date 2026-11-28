@@ -43,8 +43,9 @@ async function createDb() {
     db,
     query,
     async migrate() {
-      const sql = await readFile(new URL("../db/migrations/030_petshop_stock_conteo.sql", import.meta.url), "utf8");
-      await db.exec(sql);
+      for (const file of ["030_petshop_stock_conteo.sql", "038_tienda_online.sql"]) {
+        await db.exec(await readFile(new URL(`../db/migrations/${file}`, import.meta.url), "utf8"));
+      }
     },
     async connect() {
       const previous = tail;
