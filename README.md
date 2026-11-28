@@ -46,6 +46,7 @@ npm run dev
 
 ## Endpoints
 - `GET /health` -> `{ ok: true }`
+- `GET /public/tienda/:slug` -> tienda online del local (productos del PetShop con `en_tienda`). Requiere `booking_settings.tienda_enabled` y la migración `038_tienda_online.sql`.
 - `POST /auth/register` -> `410` (deshabilitado; usuarios se crean vía `/v2/users` o `/v2/super/tenants/:id/admin`)
 - `POST /auth/login` -> `{ token, user }`
 - `POST /auth/forgot-password` -> `{ ok: true }`

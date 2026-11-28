@@ -251,7 +251,8 @@ export const bookingSettingsSchema = z
     slot_interval: z.union([z.literal(15), z.literal(30), z.literal(60)]),
     min_notice_minutes: z.number().int().min(0).max(10080),
     max_days_ahead: z.number().int().min(1).max(180),
-    cancel_hours: z.number().int().min(0).max(168)
+    cancel_hours: z.number().int().min(0).max(168),
+    tienda_enabled: z.boolean()
   })
   .partial();
 
