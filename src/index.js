@@ -967,8 +967,11 @@ app.get("/public/booking/:slug", limitPublicBooking, async (req, res) => {
       whatsapp: booking.whatsapp
     };
 
+    // La portada ofrece el botón de la tienda si el local la prendió.
+    const tienda_enabled = Boolean(booking.tienda_enabled);
+
     // Apagada: la página muestra el aviso y el botón de WhatsApp.
-    if (!booking.enabled) return res.json({ enabled: false, business });
+    if (!booking.enabled) return res.json({ enabled: false, business, tienda_enabled });
 
     const [hours, services] = await Promise.all([
       pool.query(
@@ -986,6 +989,7 @@ app.get("/public/booking/:slug", limitPublicBooking, async (req, res) => {
     res.json({
       enabled: true,
       business,
+      tienda_enabled,
       rules: {
         min_notice_minutes: booking.min_notice_minutes,
         max_days_ahead: booking.max_days_ahead,
