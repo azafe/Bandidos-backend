@@ -566,6 +566,66 @@ export async function cobrosDeCaja(db, tenant, from) {
   return result.rows;
 }
 
+// Un único cobro por traslado. Lo usan el equipo (desde Bandimóviles/Agenda) y
+// el chofer (lo que cobró en la calle); repetir el mismo pedido es idempotente.
+export async function registrarCobro(db, tenant, solicitudId, value, userId) {
+        const { turno, solicitud } = await lockSolicitud(
+          db,
+          tenant,
+          solicitudId,
+        );
+        if (solicitud.origen === "historico") fail(409, "El histórico no genera un cobro nuevo. Se conserva su tratamiento anterior.");
+        if (
+          solicitud.cancelado ||
+          ["cancelled", "no_show"].includes(turno.status) ||
+          solicitud.bonificado ||
+          !(Number(solicitud.precio_total) > 0)
+        )
+          fail(
+            409,
+            "El traslado está cancelado, bonificado o sin precio: no se puede registrar un cobro.",
+          );
+        if (solicitud.cobro) {
+          if (
+            ["fecha", "cobrado_por", "chofer_id", "payment_method_id"].every(
+              (k) => solicitud.cobro[k] === value[k],
+            )
+          )
+            return solicitud.cobro;
+          fail(409, "Ya hay un cobro registrado con otros datos.");
+        }
+        await reference(
+          db,
+          tenant,
+          "payment_methods",
+          value.payment_method_id,
+          null,
+        );
+        await reference(
+          db,
+          tenant,
+          "employees",
+          value.chofer_id,
+          null,
+          "AND is_driver=true AND status='active'",
+        );
+        const saved = await db.query(
+          `INSERT INTO traslado_cobros(tenant_id,solicitud_id,monto,fecha,cobrado_por,chofer_id,payment_method_id,registrado_por)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+          [
+            tenant,
+            solicitud.id,
+            solicitud.precio_total,
+            value.fecha,
+            value.cobrado_por,
+            value.chofer_id,
+            value.payment_method_id,
+            userId,
+          ],
+        );
+        return saved.rows[0];
+}
+
 export function registerTrasladosRoutes(app, pool, requireRole) {
   const route = (fn) => async (req, res) => {
     try {
@@ -802,63 +862,7 @@ export function registerTrasladosRoutes(app, pool, requireRole) {
     requireRole("admin", "user", "staff"),
     route(async (req, res) => {
       const value = parse(cobroSchema, req.body);
-      const result = await transaction(pool, async (db) => {
-        const { turno, solicitud } = await lockSolicitud(
-          db,
-          req.tenantId,
-          paramId(req),
-        );
-        if (solicitud.origen === "historico") fail(409, "El histórico no genera un cobro nuevo. Se conserva su tratamiento anterior.");
-        if (
-          solicitud.cancelado ||
-          ["cancelled", "no_show"].includes(turno.status) ||
-          solicitud.bonificado ||
-          !(Number(solicitud.precio_total) > 0)
-        )
-          fail(
-            409,
-            "El traslado está cancelado, bonificado o sin precio: no se puede registrar un cobro.",
-          );
-        if (solicitud.cobro) {
-          if (
-            ["fecha", "cobrado_por", "chofer_id", "payment_method_id"].every(
-              (k) => solicitud.cobro[k] === value[k],
-            )
-          )
-            return solicitud.cobro;
-          fail(409, "Ya hay un cobro registrado con otros datos.");
-        }
-        await reference(
-          db,
-          req.tenantId,
-          "payment_methods",
-          value.payment_method_id,
-          null,
-        );
-        await reference(
-          db,
-          req.tenantId,
-          "employees",
-          value.chofer_id,
-          null,
-          "AND is_driver=true AND status='active'",
-        );
-        const saved = await db.query(
-          `INSERT INTO traslado_cobros(tenant_id,solicitud_id,monto,fecha,cobrado_por,chofer_id,payment_method_id,registrado_por)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-          [
-            req.tenantId,
-            solicitud.id,
-            solicitud.precio_total,
-            value.fecha,
-            value.cobrado_por,
-            value.chofer_id,
-            value.payment_method_id,
-            req.user.sub,
-          ],
-        );
-        return saved.rows[0];
-      });
+      const result = await transaction(pool, (db) => registrarCobro(db, req.tenantId, paramId(req), value, req.user.sub));
       res.json(result);
     }),
   );

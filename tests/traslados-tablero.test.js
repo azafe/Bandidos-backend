@@ -141,11 +141,43 @@ test("Bandimóviles 2.0: tablero, asignación rápida y avance en menos pasos", 
     assert.equal(Number(toby2.cobro.monto), 8000);
   });
 
+  await t.test("el chofer ve el precio y registra su propio cobro", async () => {
+    const choferUser = uid();
+    await pg.query("INSERT INTO users(id,tenant_id,role,email,chofer_id) VALUES($1,$2,'staff','cesar@tablero.test',$3)", [choferUser, A, cesar]);
+    users.cesar = { id: choferUser, token: jwt.sign({ sub: choferUser, role: "staff", tenant_id: A }, process.env.JWT_SECRET) };
+    const ruta = await request(`/v2/traslados/hoja-de-ruta?fecha=${day}`, "GET", undefined, "cesar");
+    assert.equal(ruta.status, 200, JSON.stringify(ruta.body));
+    const entrega = ruta.body.items.find((x) => x.pet_name === "Luna");
+    assert.ok(entrega, "César tiene la entrega de Luna");
+    assert.equal(Number(entrega.precio), 8000);
+    assert.equal(entrega.cobrado, false);
+    for (const key of ["precio_total", "cobro", "solicitud_id", "turno_id"]) assert.ok(!Object.hasOwn(entrega, key));
+    assert.deepEqual(ruta.body.medios_pago.map((m) => m.name), ["Efectivo"]);
+    const path = `/v2/traslados/${entrega.id}/cobro-chofer`;
+    assert.equal((await request(path, "POST", { payment_method_id: efectivo })).status, 403, "el equipo usa el cobro normal");
+    assert.equal((await request(path, "POST", { payment_method_id: uid() }, "cesar")).status, 400);
+    const ajeno = (await tablero()).body.viajes.find((v) => v.pet_name === "Luna").tramos.find((x) => x.chofer_id === jorge);
+    assert.equal((await request(`/v2/traslados/${ajeno.id}/cobro-chofer`, "POST", { payment_method_id: efectivo }, "cesar")).status, 404, "solo tramos propios");
+    const attempts = await Promise.all([request(path, "POST", { payment_method_id: efectivo }, "cesar"), request(path, "POST", { payment_method_id: efectivo }, "cesar")]);
+    assert.ok(attempts.every((a) => a.status === 200), JSON.stringify(attempts));
+    assert.deepEqual(Object.keys(attempts[0].body).sort(), ["cobrado", "fecha", "monto"]);
+    const cobros = await pg.query("SELECT * FROM traslado_cobros WHERE chofer_id=$1", [cesar]);
+    assert.equal(cobros.rows.length, 1);
+    assert.equal(cobros.rows[0].cobrado_por, "chofer");
+    assert.equal(cobros.rows[0].registrado_por, choferUser);
+    assert.equal((await request(`/v2/traslados/hoja-de-ruta?fecha=${day}`, "GET", undefined, "cesar")).body.items.find((x) => x.id === entrega.id).cobrado, true);
+    const viaje = (await tablero()).body.viajes.find((v) => v.pet_name === "Luna");
+    assert.equal(viaje.cobro.chofer_nombre, "César");
+    assert.equal((await request(path, "POST", { payment_method_id: efectivo }, "cesar")).status, 200, "reintento idempotente");
+  });
+
   await t.test("los turnos cancelados salen del tablero", async () => {
     const response = await request(`/agenda/${toby.id}`, "PUT", { status: "cancelled" });
     assert.ok([200, 409].includes(response.status), JSON.stringify(response.body));
-    const cancelled = await request(`/agenda/${luna.id}`, "PUT", { status: "cancelled" });
+    const nube = await agendar("Nube", "16:00");
+    assert.ok((await tablero()).body.viajes.some((v) => v.pet_name === "Nube"));
+    const cancelled = await request(`/agenda/${nube.id}`, "PUT", { status: "cancelled" });
     assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
-    assert.ok(!(await tablero()).body.viajes.some((v) => v.pet_name === "Luna"));
+    assert.ok(!(await tablero()).body.viajes.some((v) => v.pet_name === "Nube"));
   });
 });
