@@ -36,6 +36,7 @@ import {
 import { createPasswordResetStore } from "./auth/passwordResetStore.js";
 import { uploadPhoto } from "./storage.js";
 import { publicTiendaProduct, sortTiendaProducts } from "./tienda.js";
+import { registerTiendaPanelRoutes, registerTiendaPublicRoutes } from "./tiendaPedidos.js";
 import { registerEmployeePortalRoutes, restrictEmployeeAccess, validateEmployee } from "./employeePortal.js";
 import { registerChatRoutes } from "./chat.js";
 import { migrateEmployeeEcosystem, employeeMigrationNames } from "./employeeMigrations.js";
@@ -1038,6 +1039,18 @@ app.get("/public/tienda/:slug", limitPublicBooking, async (req, res) => {
   }
 });
 
+// Pedidos de la tienda: 20 por hora por IP, como las reservas online.
+const tiendaPedidoIpLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 20 });
+registerTiendaPublicRoutes(app, {
+  pool,
+  limit: limitPublicBooking,
+  ipLimiter: tiendaPedidoIpLimiter,
+  getClientIp,
+  findBookingTenantBySlug,
+  sendError,
+  notify: (tenantId, payload) => sendPushToTenant(tenantId, payload)
+});
+
 // Datos que necesita el motor de horarios para un rango de fechas. `db` es el
 // pool o el cliente de una transacción (al confirmar una reserva).
 const loadAvailabilityData = async (db, tenantId, start, end) => {
@@ -1454,6 +1467,7 @@ app.use(restrictEmployeeAccess);
 app.use(restrictDriverAccess);
 registerEmployeePortalRoutes(app, pool, requireRole);
 registerChatRoutes(app, pool, { sendPushToUsers });
+registerTiendaPanelRoutes(app, { pool, sendError });
 // Las rutas fijas deben registrarse antes de /v2/traslados/:id.
 registerTrasladosHistoricosRoutes(app, pool, requireRole);
 registerTrasladosOperacionRoutes(app, pool, requireRole);
