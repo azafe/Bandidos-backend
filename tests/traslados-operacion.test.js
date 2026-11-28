@@ -122,7 +122,8 @@ test("operación diaria y acceso exclusivo por chofer en PostgreSQL", async (t) 
     for (const other of [second.solicitud.tramos[0], foreign.solicitud.tramos[0]]) {
       assert.equal((await request(`/v2/traslados/${other.id}/estado`, "PATCH", body, "d1")).status, 404);
     }
-    assert.equal((await request(path, "PATCH", { ...body, estado: "entregado" }, "d1")).status, 409);
+    // Bandimóviles 2.0: avanzar varios pasos se admite; un estado anterior desactualizado no.
+    assert.equal((await request(path, "PATCH", { estado_anterior: "en_camino", estado: "entregado" }, "d1")).status, 409);
     assert.equal((await request(path, "PATCH", { ...body, chofer_id: drivers[1] }, "d1")).status, 400);
     const attempts = await Promise.all([request(path, "PATCH", body, "d1"), request(path, "PATCH", body, "d1")]);
     assert.ok(attempts.every((a) => a.status === 200), JSON.stringify(attempts));
@@ -131,6 +132,7 @@ test("operación diaria y acceso exclusivo por chofer en PostgreSQL", async (t) 
     for (const [before, after] of [["en_camino", "retirado"], ["retirado", "entregado"]]) {
       assert.equal((await request(path, "PATCH", { estado_anterior: before, estado: after }, "d1")).status, 200);
     }
+    assert.equal((await request(path, "PATCH", { estado_anterior: "entregado", estado: "retirado" }, "d1")).status, 409, "no se retrocede");
     const operation = (await request(`/v2/traslado-solicitudes/${own.solicitud.id}`)).body;
     assert.equal(operation.tramos.find((t) => t.tipo === "entrega").estado, "pendiente");
     assert.equal(operation.cobro, null);

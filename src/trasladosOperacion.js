@@ -101,6 +101,145 @@ export function registerTrasladosOperacionRoutes(app, pool, requireRole) {
     res.json({ items: result.rows, historicos_pendientes: historicos, historial });
   }));
 
+  // Tablero del día (Bandimóviles 2.0): un viaje por mascota con sus tramos,
+  // precio y cobro, más los viajes realizados que todavía no se cobraron.
+  // Es solo para el equipo: las cuentas de chofer siguen usando la hoja de ruta.
+  app.get("/v2/traslados/tablero", requireRole("admin", "user", "staff"), route(async (req, res) => {
+    const q = parse(z.object({ fecha }).strict(), req.query);
+    const viajes = await pool.query(
+      `SELECT s.id,s.turno_id,s.precio_total,s.bonificado,s.notas,
+        a.date AS turno_fecha,a.time AS turno_hora,a.status AS turno_status,a.pet_name,a.owner_name,
+        COALESCE(NULLIF(c.phone,''),NULLIF(p.owner_phone,'')) AS owner_phone
+       FROM traslado_solicitudes s
+       JOIN agenda_turnos a ON a.tenant_id=s.tenant_id AND a.id=s.turno_id
+       LEFT JOIN pets p ON p.tenant_id=a.tenant_id AND p.id=a.pet_id
+       LEFT JOIN customers c ON c.tenant_id=p.tenant_id AND c.id=p.customer_id
+       WHERE s.tenant_id=$1 AND NOT s.cancelado AND s.origen='agenda'
+         AND a.status NOT IN ('cancelled','no_show')
+         AND EXISTS(SELECT 1 FROM traslados t WHERE t.tenant_id=s.tenant_id AND t.solicitud_id=s.id
+           AND t.fecha_programada=$2 AND t.estado <> 'cancelado')
+       ORDER BY a.time,a.pet_name,s.id`,
+      [req.tenantId, q.fecha],
+    );
+    const porCobrar = await pool.query(
+      `SELECT s.id,s.turno_id,s.precio_total,a.date AS turno_fecha,a.time AS turno_hora,a.status AS turno_status,
+        a.pet_name,a.owner_name
+       FROM traslado_solicitudes s
+       JOIN agenda_turnos a ON a.tenant_id=s.tenant_id AND a.id=s.turno_id
+       WHERE s.tenant_id=$1 AND NOT s.cancelado AND s.origen='agenda' AND NOT s.bonificado
+         AND a.status NOT IN ('cancelled','no_show')
+         AND a.date BETWEEN ($2::date - 60) AND $2::date
+         AND NOT EXISTS(SELECT 1 FROM traslado_cobros k WHERE k.tenant_id=s.tenant_id AND k.solicitud_id=s.id)
+         AND (a.status='finished' OR NOT EXISTS(SELECT 1 FROM traslados t WHERE t.tenant_id=s.tenant_id
+           AND t.solicitud_id=s.id AND t.estado NOT IN ('entregado','cancelado')))
+       ORDER BY a.date DESC,a.time DESC LIMIT 100`,
+      [req.tenantId, q.fecha],
+    );
+    const ids = [...new Set([...viajes.rows, ...porCobrar.rows].map((r) => r.id))];
+    const [tramos, cobros] = ids.length ? await Promise.all([
+      pool.query(
+        `SELECT t.id,t.solicitud_id,t.tipo,t.chofer_id,t.vehiculo_id,t.zona_id,t.direccion,t.fecha_programada,
+          t.hora_programada,t.estado,t.notas,t.orden_ruta,t.xmin::text AS revision,
+          e.name AS chofer_nombre,v.nombre AS vehiculo_nombre
+         FROM traslados t
+         LEFT JOIN employees e ON e.tenant_id=t.tenant_id AND e.id=t.chofer_id
+         LEFT JOIN vehiculos v ON v.tenant_id=t.tenant_id AND v.id=t.vehiculo_id
+         WHERE t.tenant_id=$1 AND t.solicitud_id=ANY($2::uuid[]) AND t.estado <> 'cancelado'
+         ORDER BY t.tipo`,
+        [req.tenantId, ids],
+      ),
+      pool.query(
+        `SELECT k.solicitud_id,k.monto,k.fecha,k.cobrado_por,k.chofer_id,e.name AS chofer_nombre,m.name AS medio
+         FROM traslado_cobros k
+         LEFT JOIN employees e ON e.tenant_id=k.tenant_id AND e.id=k.chofer_id
+         LEFT JOIN payment_methods m ON m.tenant_id=k.tenant_id AND m.id=k.payment_method_id
+         WHERE k.tenant_id=$1 AND k.solicitud_id=ANY($2::uuid[])`,
+        [req.tenantId, ids],
+      ),
+    ]) : [{ rows: [] }, { rows: [] }];
+    const detalle = (row) => ({
+      ...row,
+      // busqueda antes que entrega
+      tramos: tramos.rows.filter((t) => t.solicitud_id === row.id).sort((x, y) => (x.tipo === "busqueda" ? -1 : 1) - (y.tipo === "busqueda" ? -1 : 1)),
+      cobro: cobros.rows.find((k) => k.solicitud_id === row.id) || null,
+    });
+    const legacy = await pool.query(
+      `SELECT count(*) AS count FROM agenda_turnos a WHERE a.tenant_id=$1 AND a.date=$2
+      AND a.traslado=true AND a.status NOT IN ('cancelled','no_show')
+      AND NOT EXISTS(SELECT 1 FROM traslado_solicitudes s WHERE s.tenant_id=a.tenant_id AND s.turno_id=a.id)`,
+      [req.tenantId, q.fecha],
+    );
+    res.json({
+      fecha: q.fecha,
+      viajes: viajes.rows.map(detalle),
+      por_cobrar: porCobrar.rows.map(detalle),
+      historicos_pendientes: Number(legacy.rows[0].count),
+    });
+  }));
+
+  const cambiosTramo = z.object({
+    chofer_id: uuid.nullable().optional(),
+    vehiculo_id: uuid.nullable().optional(),
+    direccion: z.string().trim().max(2000).nullable().optional(),
+    fecha_programada: fecha.optional(),
+    hora_programada: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable().optional(),
+    notas: z.string().trim().max(2000).nullable().optional(),
+  }).strict();
+  // Aplica cambios parciales a uno o varios tramos sin pisar el resto de sus datos
+  // (zona, notas, estado). Las validaciones son las mismas que al guardar desde Agenda.
+  async function aplicarCambios(db, tenant, ids, cambios) {
+    const found = await db.query(
+      "SELECT id,solicitud_id FROM traslados WHERE tenant_id=$1 AND id=ANY($2::uuid[])",
+      [tenant, ids],
+    );
+    if (found.rows.length !== ids.length) fail(404, "Tramo no encontrado.");
+    const porSolicitud = new Map();
+    for (const row of found.rows) {
+      if (!porSolicitud.has(row.solicitud_id)) porSolicitud.set(row.solicitud_id, []);
+      porSolicitud.get(row.solicitud_id).push(row.id);
+    }
+    const limpio = { ...cambios };
+    if (Object.hasOwn(limpio, "direccion")) limpio.direccion = limpio.direccion || null;
+    if (Object.hasOwn(limpio, "notas")) limpio.notas = limpio.notas || null;
+    const result = [];
+    // Orden estable de bloqueo para evitar interbloqueos entre lotes simultáneos.
+    for (const solicitudId of [...porSolicitud.keys()].sort()) {
+      const tramoIds = porSolicitud.get(solicitudId);
+      const { turno, solicitud } = await lockSolicitud(db, tenant, solicitudId);
+      if (solicitud.origen === "historico") fail(409, "El traslado importado conserva su historia y no se edita.");
+      const saved = await saveSolicitud(db, tenant, turno, {
+        precio_total: solicitud.precio_total == null ? null : Number(solicitud.precio_total),
+        bonificado: solicitud.bonificado, notas: solicitud.notas,
+        tramos: solicitud.tramos.filter((t) => t.estado !== "cancelado" || tramoIds.includes(t.id))
+          .map((t) => ({ ...tramoInput(t), ...(tramoIds.includes(t.id) ? limpio : {}) })),
+      }, solicitud);
+      result.push(saved);
+    }
+    return result;
+  }
+
+  app.post("/v2/traslados/asignar", requireRole("admin", "user", "staff"), route(async (req, res) => {
+    const input = parse(z.object({
+      ids: z.array(uuid).min(1).max(200),
+      chofer_id: uuid.nullable().optional(),
+      vehiculo_id: uuid.nullable().optional(),
+    }).strict(), req.body);
+    if (!Object.hasOwn(input, "chofer_id") && !Object.hasOwn(input, "vehiculo_id"))
+      fail(400, "Elegí un chofer o un móvil para asignar.");
+    const ids = [...new Set(input.ids)];
+    const cambios = Object.fromEntries(["chofer_id", "vehiculo_id"].filter((k) => Object.hasOwn(input, k)).map((k) => [k, input[k]]));
+    const saved = await transaction(pool, (db) => aplicarCambios(db, req.tenantId, ids, cambios));
+    res.json({ ok: true, actualizados: ids.length, solicitudes: saved.map((s) => s.id) });
+  }));
+
+  app.patch("/v2/traslados/:id", requireRole("admin", "user", "staff"), route(async (req, res) => {
+    const id = parse(uuid, req.params.id);
+    const cambios = parse(cambiosTramo, req.body);
+    if (!Object.keys(cambios).length) fail(400, "No hay cambios para guardar.");
+    const [saved] = await transaction(pool, (db) => aplicarCambios(db, req.tenantId, [id], cambios));
+    res.json(saved);
+  }));
+
   app.put("/v2/traslados/orden-ruta", requireRole("admin"), route(async (req, res) => {
     const input = parse(z.object({
       fecha, chofer_id: uuid, vehiculo_id: uuid,
@@ -150,11 +289,12 @@ export function registerTrasladosOperacionRoutes(app, pool, requireRole) {
       if (solicitud.cancelado || ["cancelled", "no_show"].includes(turno.status)) fail(409, "El traslado está cancelado.");
       if (target.estado === input.estado) return target;
       if (target.estado !== input.estado_anterior) fail(409, "El estado cambió. Volvé a cargar tus traslados.");
+      // Se puede avanzar más de un paso (retirar sin marcar «en camino»); nunca retroceder.
       const saved = await saveSolicitud(db, req.tenantId, turno, {
         precio_total: solicitud.precio_total == null ? null : Number(solicitud.precio_total),
         bonificado: solicitud.bonificado, notas: solicitud.notas,
         tramos: solicitud.tramos.map((t) => ({ ...tramoInput(t), ...(t.id === id ? { estado: input.estado } : {}) })),
-      }, solicitud);
+      }, solicitud, { saltarEstados: true });
       return saved.tramos.find((t) => t.id === id);
     });
     // La respuesta tampoco revela el otro tramo ni la información económica.
