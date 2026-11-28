@@ -44,9 +44,10 @@ export function restrictEmployeeAccess(req,res,next) {
   if (!req.employeeActive) return res.status(403).json({ message:'Tu acceso está inactivo. Contactá al administrador.', employee_inactive:true });
   if (path==='/v2/me/employee' && req.method==='GET') return next();
   if (path.startsWith('/v2/chat/') || path==='/v2/chat') return next();
-  if (path==='/push/subscribe' && ['POST','DELETE'].includes(req.method) && !req.driverId) return next();
+  if (path==='/push/subscribe' && ['POST','DELETE'].includes(req.method)) return next();
   if (req.driverId && ((req.method==='GET' && path==='/v2/traslados/hoja-de-ruta') ||
-      (req.method==='PATCH' && /^\/v2\/traslados\/[a-f\d-]+\/estado$/i.test(path)))) return next();
+      (req.method==='PATCH' && /^\/v2\/traslados\/[a-f\d-]+\/estado$/i.test(path)) ||
+      (req.method==='POST' && /^\/v2\/traslados\/[a-f\d-]+\/cobro-chofer$/i.test(path)))) return next();
   return res.status(403).json({ message:'Tu cuenta solo tiene acceso a tu espacio personal y al chat.' });
 }
 

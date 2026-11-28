@@ -10,6 +10,10 @@ process.env.DATABASE_URL ||= "postgresql://localhost:5432/unused";
 process.env.JWT_SECRET ||= "test-secret";
 const { app } = await import("../src/index.js");
 const { pool } = await import("../src/db.js");
+const { configurarAvisosChofer, avisosDeCambio } = await import("../src/traslados.js");
+const avisos = [];
+configurarAvisosChofer(async (lote) => { avisos.push(...lote); });
+const esperarAvisos = () => new Promise((resolve) => setTimeout(resolve, 20));
 const uid = () => crypto.randomUUID();
 const day = "2026-11-20";
 
@@ -92,6 +96,34 @@ test("Bandimóviles 2.0: tablero, asignación rápida y avance en menos pasos", 
     assert.ok(after.every((x) => x.chofer_id === jorge && x.vehiculo_id === movil && x.chofer_nombre === "Jorge"));
     assert.ok(after.every((x) => x.direccion === "San Martín 100"));
     assert.equal(after.filter((x) => x.zona_id === zona).length, 2, "la zona de la búsqueda no se pierde");
+  });
+
+  await t.test("avisos al chofer: asignación, cambios y viajes quitados", async () => {
+    // Lo asignado en el paso anterior: un aviso por tramo para Jorge.
+    assert.equal(avisos.filter((a) => a.tipo_aviso === "nuevo" && a.chofer_id === jorge).length, 4);
+    assert.ok(avisos.every((a) => a.tenant === A));
+    avisos.length = 0;
+    const luna = (await tablero()).body.viajes.find((v) => v.pet_name === "Luna");
+    const busqueda = luna.tramos.find((x) => x.tipo === "busqueda");
+    await request(`/v2/traslados/${busqueda.id}`, "PATCH", { notas: "Timbre roto" });
+    await esperarAvisos();
+    assert.equal(avisos.length, 0, "las notas no avisan");
+    await request(`/v2/traslados/${busqueda.id}`, "PATCH", { hora_programada: "08:45" });
+    await esperarAvisos();
+    assert.deepEqual(avisos.map((a) => [a.tipo_aviso, a.chofer_id, a.hora, a.pet_name]), [["cambio", jorge, "08:45", "Luna"]]);
+    avisos.length = 0;
+    const fallido = await request("/v2/traslados/asignar", "POST", { ids: [busqueda.id], chofer_id: ajeno });
+    assert.equal(fallido.status, 400);
+    await esperarAvisos();
+    assert.equal(avisos.length, 0, "un error no avisa");
+    await request(`/v2/traslados/${busqueda.id}`, "PATCH", { chofer_id: cesar });
+    await esperarAvisos();
+    assert.deepEqual(avisos.map((a) => [a.tipo_aviso, a.chofer_id]).sort(), [["nuevo", cesar], ["quitado", jorge]].sort());
+    avisos.length = 0;
+    await request(`/v2/traslados/${busqueda.id}`, "PATCH", { chofer_id: jorge });
+    await esperarAvisos();
+    avisos.length = 0;
+    assert.equal(avisosDeCambio(A, { pet_name: "X", date: day }, null, [{ tipo: "busqueda", estado: "pendiente", chofer_id: null }]).length, 0);
   });
 
   await t.test("editar un tramo cambia solo lo pedido", async () => {
