@@ -32,7 +32,7 @@ test("createsCycle detecta ciclos largos", () => {
 test("equipo: organigrama y personal", async (t) => {
   const db = new PGlite({ parsers: { 1082: (value) => value } });
   await db.exec(`
-    CREATE TABLE tenants(id uuid PRIMARY KEY,status text DEFAULT 'active',suspended_reason text);
+    CREATE TABLE tenants(id uuid PRIMARY KEY,status text DEFAULT 'active',suspended_reason text,name text,enabled_modules jsonb);
     CREATE TABLE employees(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),tenant_id uuid NOT NULL REFERENCES tenants(id),name text NOT NULL,role text NOT NULL,
       phone text,email text,status text NOT NULL CHECK (status IN ('active','inactive')),notes text,commission_rate numeric DEFAULT 0.40,
       is_driver boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT now());

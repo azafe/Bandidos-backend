@@ -17,9 +17,9 @@ import jwt from "jsonwebtoken";
 
 const usersById = new Map();
 
-export function registerUser({ role, tenant_id = null, status = "active", suspended_reason = null }) {
+export function registerUser({ role, tenant_id = null, status = "active", suspended_reason = null, enabled_modules = null, tenant_name = null }) {
   const id = crypto.randomUUID();
-  usersById.set(id, { role, tenant_id, status, suspended_reason });
+  usersById.set(id, { role, tenant_id, status, suspended_reason, enabled_modules, tenant_name });
   return id;
 }
 
@@ -64,7 +64,9 @@ export function handleAuthRevalidation(sql, params) {
       role: user.role,
       tenant_id: user.tenant_id,
       tenant_status: user.status,
-      suspended_reason: user.suspended_reason
+      suspended_reason: user.suspended_reason,
+      tenant_name: user.tenant_name,
+      enabled_modules: user.enabled_modules
     }]
   };
 }
