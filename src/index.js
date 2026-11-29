@@ -40,6 +40,8 @@ import { publicTiendaProduct, sortTiendaProducts } from "./tienda.js";
 import { registerTiendaPanelRoutes, registerTiendaPublicRoutes } from "./tiendaPedidos.js";
 import { registerEmployeePortalRoutes, restrictEmployeeAccess, validateEmployee } from "./employeePortal.js";
 import { registerChatRoutes } from "./chat.js";
+import { moduleForPath, isModuleEnabled, NEW_TENANT_DISABLED_MODULES } from "./modules.js";
+import { seedTenantDefaults } from "./tenantSetup.js";
 import { migrateEmployeeEcosystem, employeeMigrationNames } from "./employeeMigrations.js";
 import {
   BOOKING_SIZES,
@@ -967,13 +969,18 @@ const limitPublicBooking = (req, res, next) => {
 // Local publicado por slug, o null si no existe o el local está suspendido.
 const findBookingTenantBySlug = async (slug) => {
   const { rows } = await pool.query(
-    `SELECT bs.*, t.name AS tenant_name, t.logo_url, t.primary_color, t.secondary_color
+    `SELECT bs.*, t.name AS tenant_name, t.logo_url, t.primary_color, t.secondary_color,
+            t.enabled_modules
      FROM booking_settings bs
      JOIN tenants t ON t.id = bs.tenant_id
      WHERE bs.slug = $1 AND t.status = 'active'`,
     [String(slug).toLowerCase()]
   );
-  return rows[0] ?? null;
+  const row = rows[0] ?? null;
+  // La tienda pública es parte del PetShop: si el local lo tiene apagado, la
+  // tienda queda cerrada aunque su configuración diga lo contrario.
+  if (row && !isModuleEnabled(row.enabled_modules, "petshop")) row.tienda_enabled = false;
+  return row;
 };
 
 const publicServiceView = (serviceType) => ({
@@ -1434,6 +1441,7 @@ app.use((req, res, next) => {
 
   pool.query(
     `SELECT u.role, u.tenant_id, t.status AS tenant_status, t.suspended_reason,
+            t.name AS tenant_name, t.enabled_modules,
             u.chofer_id, u.employee_id, e.status AS chofer_status, e.is_driver,
             pe.status AS employee_status, pe.is_driver AS employee_is_driver, pe.name AS employee_name
      FROM users u
@@ -1451,6 +1459,7 @@ app.use((req, res, next) => {
       const row = rows[0];
       req.user.role = row.role;
       req.tenantId = row.tenant_id ?? null;
+      req.tenantName = row.tenant_name ?? null;
       req.employeeId = row.employee_id ?? null;
       req.employeeActive = row.employee_status === "active";
       req.employeeName = row.employee_name ?? null;
@@ -1483,6 +1492,13 @@ app.use((req, res, next) => {
           message: "Tenant is inactive",
           suspended_reason: row.suspended_reason ?? null,
         });
+      }
+
+      // El módulo apagado para este local no responde, aunque se llame directo
+      // a la API sin pasar por el menú (ver src/modules.js).
+      const mod = moduleForPath(req.path);
+      if (mod && !isModuleEnabled(row.enabled_modules, mod)) {
+        return res.status(403).json({ message: "Module disabled", module: mod });
       }
 
       next();
@@ -5202,24 +5218,27 @@ app.post("/v2/super/tenants", requireAuth, requireSuperAdmin, async (req, res) =
   if (!parsed.success) return sendError(res, 400, "Invalid request body");
 
   const { name, logo_url, primary_color, secondary_color, plan, enabled_modules } = parsed.data;
+  // Traslados e Inversores arrancan apagados salvo que el super admin los
+  // prenda explícitamente (ver src/modules.js).
+  const modules = { ...NEW_TENANT_DISABLED_MODULES, ...(enabled_modules ?? {}) };
+  const client = await pool.connect();
   try {
-    const result = await pool.query(
+    await client.query("BEGIN");
+    const result = await client.query(
       `INSERT INTO tenants (name, logo_url, primary_color, secondary_color, plan, enabled_modules)
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING *`,
-      [
-        name, 
-        logo_url ?? null, 
-        primary_color ?? null, 
-        secondary_color ?? null, 
-        plan, 
-        enabled_modules ? JSON.stringify(enabled_modules) : undefined
-      ]
+      [name, logo_url ?? null, primary_color ?? null, secondary_color ?? null, plan, JSON.stringify(modules)]
     );
+    await seedTenantDefaults(client, result.rows[0].id);
+    await client.query("COMMIT");
     res.status(201).json(result.rows[0]);
   } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
     console.error(err);
     sendError(res, 500, "Unexpected error");
+  } finally {
+    client.release();
   }
 });
 

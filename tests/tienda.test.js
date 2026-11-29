@@ -26,7 +26,7 @@ async function createDb() {
   const db = new PGlite({ parsers: { 1082: (value) => value } });
   await db.exec(`
     CREATE TABLE tenants(id uuid PRIMARY KEY,name text,status text DEFAULT 'active',suspended_reason text,
-      logo_url text,primary_color text,secondary_color text);
+      logo_url text,primary_color text,secondary_color text,enabled_modules jsonb);
     CREATE TABLE employees(id uuid PRIMARY KEY,tenant_id uuid,name text,status text,is_driver boolean);
     CREATE TABLE users(id uuid PRIMARY KEY,tenant_id uuid REFERENCES tenants(id),role text,email text,chofer_id uuid,employee_id uuid);
     CREATE TABLE booking_settings(tenant_id uuid PRIMARY KEY REFERENCES tenants(id),enabled boolean NOT NULL DEFAULT false,

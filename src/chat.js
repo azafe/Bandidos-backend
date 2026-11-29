@@ -159,7 +159,7 @@ export function registerChatRoutes(app,pool,{sendPushToUsers=async()=>{}}={}) {
     });
     res.status(201).json(saved);
     // Los avisos de chat solo van a sus miembros, nunca al local completo.
-    if(inserted) void sendPushToUsers(req.tenantId,recipients,{title:'Nuevo mensaje en Bandidos',body:'Tenés un mensaje del equipo.',url:'/chat'}).catch(e=>console.error('[chat push]',e.message));
+    if(inserted) void sendPushToUsers(req.tenantId,recipients,{title:req.tenantName?`Nuevo mensaje en ${req.tenantName}`:'Nuevo mensaje del equipo',body:'Tenés un mensaje del equipo.',url:'/chat'}).catch(e=>console.error('[chat push]',e.message));
   }));
   app.post('/v2/chat/:id/read',route(async(req,res)=>{
     const id=parse(uuid,req.params.id),{through}=parse(z.object({through:seq}).strict(),req.body);
