@@ -43,7 +43,7 @@ export function sortTiendaProducts(products) {
 // ── Pedidos (etapa 2) ──────────────────────────────────────────────────────
 
 export const DELIVERY_KEYS = ["retiro", "turno", "bandimovil", "envio"];
-export const PAYMENT_KEYS = ["transferencia", "efectivo", "tarjeta"];
+export const PAYMENT_KEYS = ["transferencia", "efectivo", "tarjeta", "mercadopago"];
 export const PEDIDO_STATUSES = ["nuevo", "confirmado", "listo", "entregado", "cancelado"];
 export const MAX_ITEMS = 30;
 export const MAX_QTY = 50;

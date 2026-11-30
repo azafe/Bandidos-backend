@@ -49,7 +49,7 @@ async function createDb() {
       product_id uuid NOT NULL REFERENCES petshop_products(id) ON DELETE RESTRICT,type text NOT NULL CHECK (type IN ('in','out','adjust')),
       quantity int NOT NULL,note text,created_at timestamptz NOT NULL DEFAULT now(),tenant_id uuid NOT NULL REFERENCES tenants(id));
   `);
-  for (const file of ["030_petshop_stock_conteo.sql", "038_tienda_online.sql", "039_tienda_pedidos.sql"]) {
+  for (const file of ["030_petshop_stock_conteo.sql", "038_tienda_online.sql", "039_tienda_pedidos.sql", "040_tienda_mercadopago.sql"]) {
     await db.exec(await readFile(new URL(`../db/migrations/${file}`, import.meta.url), "utf8"));
   }
   let tail = Promise.resolve();
