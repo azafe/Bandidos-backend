@@ -37,7 +37,8 @@ import {
 import { createPasswordResetStore } from "./auth/passwordResetStore.js";
 import { uploadPhoto } from "./storage.js";
 import { publicTiendaProduct, sortTiendaProducts } from "./tienda.js";
-import { registerTiendaPanelRoutes, registerTiendaPublicRoutes } from "./tiendaPedidos.js";
+import { tokenKey } from "./mercadoPago.js";
+import { registerTiendaPagoRoutes, registerTiendaPanelRoutes, registerTiendaPublicRoutes } from "./tiendaPedidos.js";
 import { registerEmployeePortalRoutes, restrictEmployeeAccess, validateEmployee } from "./employeePortal.js";
 import { registerChatRoutes } from "./chat.js";
 import { moduleForPath, isModuleEnabled, NEW_TENANT_DISABLED_MODULES } from "./modules.js";
@@ -1051,11 +1052,17 @@ app.get("/public/tienda/:slug", limitPublicBooking, async (req, res) => {
     const booking = await findBookingTenantBySlug(req.params.slug);
     if (!booking || !booking.tienda_enabled) return sendError(res, 404, "Store not found");
 
-    const products = await pool.query(
-      `SELECT id, name, category, descripcion, foto_url, price, stock
-       FROM petshop_products WHERE tenant_id = $1 AND en_tienda = true`,
-      [booking.tenant_id]
-    );
+    const [products, mp] = await Promise.all([
+      pool.query(
+        `SELECT id, name, category, descripcion, foto_url, price, stock
+         FROM petshop_products WHERE tenant_id = $1 AND en_tienda = true`,
+        [booking.tenant_id]
+      ),
+      // Sin la migración 040 o sin la clave del servidor: no se ofrece Mercado Pago.
+      tokenKey()
+        ? pool.query(`SELECT 1 FROM tienda_mercadopago WHERE tenant_id = $1`, [booking.tenant_id]).catch(() => ({ rowCount: 0 }))
+        : { rowCount: 0 }
+    ]);
 
     res.json({
       business: {
@@ -1068,6 +1075,7 @@ app.get("/public/tienda/:slug", limitPublicBooking, async (req, res) => {
       },
       // Para el botón "Reservar turno": solo si la web de reservas está prendida.
       booking_enabled: Boolean(booking.enabled),
+      mp_enabled: mp.rowCount > 0,
       products: sortTiendaProducts(products.rows.map(publicTiendaProduct))
     });
   } catch (err) {
@@ -1085,7 +1093,17 @@ registerTiendaPublicRoutes(app, {
   getClientIp,
   findBookingTenantBySlug,
   sendError,
-  notify: (tenantId, payload) => sendPushToTenant(tenantId, payload)
+  notify: (tenantId, payload) => sendPushToTenant(tenantId, payload),
+  appBase: () => publicAppBaseUrl()
+});
+// Pago con Mercado Pago: estado del pedido para el cliente, reintento y aviso de MP.
+registerTiendaPagoRoutes(app, {
+  pool,
+  limit: limitPublicBooking,
+  findBookingTenantBySlug,
+  sendError,
+  notify: (tenantId, payload) => sendPushToTenant(tenantId, payload),
+  appBase: () => publicAppBaseUrl()
 });
 
 // Datos que necesita el motor de horarios para un rango de fechas. `db` es el
@@ -1513,7 +1531,7 @@ app.use(restrictEmployeeAccess);
 app.use(restrictDriverAccess);
 registerEmployeePortalRoutes(app, pool, requireRole);
 registerChatRoutes(app, pool, { sendPushToUsers });
-registerTiendaPanelRoutes(app, { pool, sendError });
+registerTiendaPanelRoutes(app, { pool, sendError, requireAdmin: requireRole("admin") });
 // Las rutas fijas deben registrarse antes de /v2/traslados/:id.
 registerTrasladosHistoricosRoutes(app, pool, requireRole);
 registerTrasladosOperacionRoutes(app, pool, requireRole, { sendPushToTenant });

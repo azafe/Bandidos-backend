@@ -48,6 +48,7 @@ npm run dev
 - `GET /health` -> `{ ok: true }`
 - `GET /public/tienda/:slug` -> tienda online del local (productos del PetShop con `en_tienda`). Requiere `booking_settings.tienda_enabled` y la migración `038_tienda_online.sql`.
 - `POST /public/tienda/:slug/pedidos` -> guarda el pedido (precios del servidor, sin tocar stock). `GET /v2/tienda/pedidos` y `POST /v2/tienda/pedidos/:id/estado` -> panel: confirmar crea la venta del PetShop y descuenta stock; cancelar un confirmado la borra y lo devuelve. Migración `039_tienda_pedidos.sql`.
+- Mercado Pago en la tienda (migración `040_tienda_mercadopago.sql`): `GET|PUT|DELETE /v2/tienda/mercadopago` (admin conecta el Access Token del local, se guarda cifrado), `GET /public/tienda/:slug/pedidos/:token`, `POST /public/tienda/:slug/pedidos/:token/pagar` y el aviso `POST /public/mercadopago/webhook/:token`. Necesita `MP_TOKEN_KEY` (32 bytes, `openssl rand -base64 32`). Opcional: `BACKEND_PUBLIC_URL` (si no, usa `RAILWAY_PUBLIC_DOMAIN`) y `PUBLIC_APP_URL` para la vuelta del pago.
 - `POST /auth/register` -> `410` (deshabilitado; usuarios se crean vía `/v2/users` o `/v2/super/tenants/:id/admin`)
 - `POST /auth/login` -> `{ token, user }`
 - `POST /auth/forgot-password` -> `{ ok: true }`
