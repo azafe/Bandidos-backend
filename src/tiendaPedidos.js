@@ -59,7 +59,7 @@ const listQuerySchema = z.object({
 const nuevoToken = () => crypto.randomBytes(24).toString("hex");
 
 // Token de Mercado Pago del local, descifrado; null si no tiene o el servidor no tiene la clave.
-async function tokenDelLocal(db, tenantId) {
+export async function tokenDelLocal(db, tenantId) {
   const key = tokenKey();
   if (!key) return null;
   const { rows } = await db.query(`SELECT access_token_enc FROM tienda_mercadopago WHERE tenant_id = $1`, [tenantId]);
@@ -73,7 +73,7 @@ async function tokenDelLocal(db, tenantId) {
 }
 
 // Base pública del backend para el aviso de Mercado Pago.
-function backendBase(req) {
+export function backendBase(req) {
   const explicit = process.env.BACKEND_PUBLIC_URL?.replace(/\/+$/, "");
   if (explicit) return explicit;
   if (process.env.RAILWAY_PUBLIC_DOMAIN) return `https://${process.env.RAILWAY_PUBLIC_DOMAIN}`;

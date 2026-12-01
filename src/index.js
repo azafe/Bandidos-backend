@@ -39,6 +39,7 @@ import { uploadPhoto } from "./storage.js";
 import { publicTiendaProduct, sortTiendaProducts } from "./tienda.js";
 import { tokenKey } from "./mercadoPago.js";
 import { registerTiendaPagoRoutes, registerTiendaPanelRoutes, registerTiendaPublicRoutes } from "./tiendaPedidos.js";
+import { registerLinksPagoPublicRoutes, registerLinksPagoRoutes } from "./linksPago.js";
 import { registerEmployeePortalRoutes, restrictEmployeeAccess, validateEmployee } from "./employeePortal.js";
 import { registerChatRoutes } from "./chat.js";
 import { moduleForPath, isModuleEnabled, NEW_TENANT_DISABLED_MODULES } from "./modules.js";
@@ -1105,6 +1106,8 @@ registerTiendaPagoRoutes(app, {
   notify: (tenantId, payload) => sendPushToTenant(tenantId, payload),
   appBase: () => publicAppBaseUrl()
 });
+// Aviso de Mercado Pago de los links de pago de turnos (src/linksPago.js).
+registerLinksPagoPublicRoutes(app, { pool, notify: (tenantId, payload) => sendPushToTenant(tenantId, payload) });
 
 // Datos que necesita el motor de horarios para un rango de fechas. `db` es el
 // pool o el cliente de una transacción (al confirmar una reserva).
@@ -1532,6 +1535,7 @@ app.use(restrictDriverAccess);
 registerEmployeePortalRoutes(app, pool, requireRole);
 registerChatRoutes(app, pool, { sendPushToUsers });
 registerTiendaPanelRoutes(app, { pool, sendError, requireAdmin: requireRole("admin") });
+registerLinksPagoRoutes(app, { pool, sendError, requireRole });
 // Las rutas fijas deben registrarse antes de /v2/traslados/:id.
 registerTrasladosHistoricosRoutes(app, pool, requireRole);
 registerTrasladosOperacionRoutes(app, pool, requireRole, { sendPushToTenant });
